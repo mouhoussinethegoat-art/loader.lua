@@ -1,4 +1,11 @@
 -- ===============================
+-- LOGGING
+-- ===============================
+local function logError(context, err)
+    warn("[loader] " .. tostring(context) .. ": " .. tostring(err))
+end
+
+-- ===============================
 -- PHASE 1: IMMEDIATE BYPASS SETUP
 -- ===============================
 local tpService = cloneref(game:GetService("TeleportService"))
@@ -32,7 +39,7 @@ task.spawn(function()
     local maxWaitTime = 2.0 -- Reduced from 2.5 for faster execution
     
     while not stoppedTp and (tick() - startTime) < maxWaitTime do
-        pcall(function()
+        local ok, err = pcall(function()
             for _, v in logService:GetLogHistory() do
                 if v.message and v.message:find("cannot be cloned") then
                     stoppedTp = true
@@ -40,14 +47,16 @@ task.spawn(function()
                 end
             end
         end)
+        if not ok then logError("bypass log scan", err) end
         if stoppedTp then break end
         task.wait(0.1) -- Slightly longer wait to reduce CPU usage
     end
     
-    pcall(function()
+    local ok, err = pcall(function()
         tpService:TeleportCancel()
         tpService:SetTeleportGui(nil)
     end)
+    if not ok then logError("teleport cancel", err) end
 end)
 
 wait(0.2) -- Small wait for bypass to complete
@@ -152,12 +161,29 @@ function HttpClient:makeRequest(url, method, body)
         headers["X-Roblox-Signature"] = sig
         headers["X-Timestamp"] = tostring(ts)
     end
-    local success, response = pcall(self.request, {Url = url, Method = method or "GET", Headers = headers, Body = body and HttpService:JSONEncode(body) or nil})
-    if success and response.Success and response.Body and response.Body ~= "" then
-        local ok, decoded = pcall(HttpService.JSONDecode, HttpService, response.Body)
-        return ok and decoded or nil
+    if not self.request then
+        logError("HTTP request to " .. url, "no HTTP request function available")
+        return nil
     end
-    return nil
+    local success, response = pcall(self.request, {Url = url, Method = method or "GET", Headers = headers, Body = body and HttpService:JSONEncode(body) or nil})
+    if not success then
+        logError("HTTP request to " .. url, response)
+        return nil
+    end
+    if type(response) ~= "table" or not response.Success then
+        local status = type(response) == "table" and response.StatusCode or "?"
+        logError("HTTP request to " .. url, "request failed (status " .. tostring(status) .. ")")
+        return nil
+    end
+    if not response.Body or response.Body == "" then
+        return nil
+    end
+    local ok, decoded = pcall(HttpService.JSONDecode, HttpService, response.Body)
+    if not ok then
+        logError("JSON decode from " .. url, decoded)
+        return nil
+    end
+    return decoded
 end
 
 local httpClient = HttpClient.new()
@@ -167,9 +193,16 @@ function ServerAPI.getBots()
     local response = httpClient:makeRequest(CONFIG.API_URL .. "/bots", "GET")
     if not response or not response.data then return {} end
     local success, decrypted = pcall(fastDecrypt, response.data, CONFIG.ENCRYPTION_KEY)
-    if not success or not decrypted then return {} end
+    if not success or not decrypted then
+        logError("bot list decrypt", success and "empty result" or decrypted)
+        return {}
+    end
     local ok, data = pcall(HttpService.JSONDecode, HttpService, decrypted)
-    return ok and data or {}
+    if not ok then
+        logError("bot list decode", data)
+        return {}
+    end
+    return data
 end
 
 function ServerAPI.addBot(userId)
@@ -232,7 +265,11 @@ local function sendDiscordWebhook(animal, playerCount)
         embeds = {embed}
     }
     
-    pcall(function()
+    if not request then
+        logError("discord webhook", "no HTTP request function available")
+        return
+    end
+    local ok, err = pcall(function()
         request({
             Url = CONFIG.WEBHOOK_URL,
             Method = "POST",
@@ -240,6 +277,7 @@ local function sendDiscordWebhook(animal, playerCount)
             Body = HttpService:JSONEncode(data)
         })
     end)
+    if not ok then logError("discord webhook", err) end
 end
 
 local kickDetected = false
@@ -265,31 +303,34 @@ function Scanner:scanAll()
     
     for _, obj in ipairs(debrisChildren) do
         task.spawn(function()
-            local overhead = obj:FindFirstChild("AnimalOverhead")
-            if overhead then
-                local genLabel = overhead:FindFirstChild("Generation")
-                local nameLabel = overhead:FindFirstChild("DisplayName")
-                local mutLabel = overhead:FindFirstChild("Mutation")
-                
-                if genLabel and nameLabel and mutLabel then
-                    local genText = genLabel.Text
-                    local animalName = nameLabel.Text
-                    local mutation = cleanRichText(mutLabel.Text)
+            local ok, err = pcall(function()
+                local overhead = obj:FindFirstChild("AnimalOverhead")
+                if overhead then
+                    local genLabel = overhead:FindFirstChild("Generation")
+                    local nameLabel = overhead:FindFirstChild("DisplayName")
+                    local mutLabel = overhead:FindFirstChild("Mutation")
                     
-                    if genText and string.sub(genText, 1, 1) == "$" then
-                        local genValue = parseGenValue(genText)
+                    if genLabel and nameLabel and mutLabel then
+                        local genText = genLabel.Text
+                        local animalName = nameLabel.Text
+                        local mutation = cleanRichText(mutLabel.Text)
                         
-                        if genValue >= CONFIG.MIN_GEN_VALUE and mutation and mutation ~= "" and mutation ~= "None" then
-                            table.insert(self.animalsCache, {
-                                name = animalName,
-                                genValue = genValue,
-                                genText = formatNum(genValue),
-                                rarity = mutation
-                            })
+                        if genText and string.sub(genText, 1, 1) == "$" then
+                            local genValue = parseGenValue(genText)
+                            
+                            if genValue >= CONFIG.MIN_GEN_VALUE and mutation and mutation ~= "" and mutation ~= "None" then
+                                table.insert(self.animalsCache, {
+                                    name = animalName,
+                                    genValue = genValue,
+                                    genText = formatNum(genValue),
+                                    rarity = mutation
+                                })
+                            end
                         end
                     end
                 end
-            end
+            end)
+            if not ok then logError("scan object", err) end
             scannedCount = scannedCount + 1
         end)
     end
@@ -317,7 +358,10 @@ local function checkForBots()
 end
 
 local function serverHop()
-    loadstring(game:HttpGet('https://raw.githubusercontent.com/Cesare0328/my-scripts/refs/heads/main/CachedServerhop.lua'))()
+    local ok, err = pcall(function()
+        loadstring(game:HttpGet('https://raw.githubusercontent.com/Cesare0328/my-scripts/refs/heads/main/CachedServerhop.lua'))()
+    end)
+    if not ok then logError("server hop", err) end
 end
 
 local function initialize()
@@ -332,7 +376,9 @@ local function initialize()
         end
     end)
     
-    ServerAPI.addBot(LocalPlayer.UserId)
+    if not ServerAPI.addBot(LocalPlayer.UserId) then
+        logError("register bot", "server did not confirm registration")
+    end
     
     if checkForBots() then 
         task.wait(1) 
@@ -351,14 +397,16 @@ local function initialize()
         for _, animal in ipairs(scanner.animalsCache) do
             if animal.genValue >= CONFIG.MIN_GEN_VALUE then
                 -- Send to original API
-                ServerAPI.reportBrainrot({
+                if not ServerAPI.reportBrainrot({
                     job_id = game.JobId, 
                     animal_name = animal.name, 
                     generation = animal.genText, 
                     gen_value = animal.genValue, 
                     rarity = animal.rarity, 
                     players = playerCount
-                })
+                }) then
+                    logError("report brainrot", "failed for " .. tostring(animal.name))
+                end
                 
                 -- Send to Discord webhook
                 sendDiscordWebhook(animal, playerCount)
@@ -374,8 +422,9 @@ end
 
 task.spawn(function()
     local success, err = pcall(initialize)
-    if not success then 
-        task.wait(5) 
-        serverHop() 
+    if not success then
+        logError("initialize", err)
+        task.wait(5)
+        serverHop()
     end
 end)
