@@ -61,6 +61,19 @@ local CONFIG = {
     WEBHOOK_URL = "https://discord.com/api/webhooks/1451682722304102483/w6k5eyJhD6jaoQUzEZVlXvEldyQch3xVgr3nsOUXAJeBAAMkIckMVFw26Yp5_BRM6tCt",
 }
 
+-- ===============================
+-- SHARED UTILITIES
+-- ===============================
+local function getRequestFunction()
+    return syn and syn.request or http_request or (http and http.request) or (fluxus and fluxus.request) or request
+end
+
+local function safeJsonDecode(body)
+    if not body or body == "" then return nil end
+    local ok, decoded = pcall(HttpService.JSONDecode, HttpService, body)
+    return ok and decoded or nil
+end
+
 local b64lookup = {}
 for i = 1, 64 do b64lookup[string.byte('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', i)] = i - 1 end
 
@@ -78,7 +91,8 @@ local function fastBase64Decode(e)
 end
 
 local function fastDecrypt(e, k)
-    local b, kl, dl = fastBase64Decode(e), #k, #fastBase64Decode(e)
+    local b, kl = fastBase64Decode(e), #k
+    local dl = #b
     local r, kb = table.create(dl), table.create(kl)
     for i = 1, kl do kb[i] = string.byte(k, i) end
     for i = 1, dl do r[i] = bit32.bxor(string.byte(b, i), kb[((i - 1) % kl) + 1]) end
@@ -131,7 +145,8 @@ local function formatNum(n)
 end
 
 local function generateSignature()
-    local t, d = os.time() * 1000, CONFIG.SECRET_KEY .. os.time() * 1000
+    local t = os.time() * 1000
+    local d = CONFIG.SECRET_KEY .. t
     local h = 0
     for i = 1, #d do h = (h * 31 + string.byte(d, i)) % 2147483647 end
     return "RBX_" .. string.format("%08x", h), t
@@ -141,7 +156,7 @@ local HttpClient = {}
 HttpClient.__index = HttpClient
 function HttpClient.new()
     local self = setmetatable({}, HttpClient)
-    self.request = syn and syn.request or http_request or (http and http.request) or (fluxus and fluxus.request) or request
+    self.request = getRequestFunction()
     return self
 end
 
@@ -153,9 +168,8 @@ function HttpClient:makeRequest(url, method, body)
         headers["X-Timestamp"] = tostring(ts)
     end
     local success, response = pcall(self.request, {Url = url, Method = method or "GET", Headers = headers, Body = body and HttpService:JSONEncode(body) or nil})
-    if success and response.Success and response.Body and response.Body ~= "" then
-        local ok, decoded = pcall(HttpService.JSONDecode, HttpService, response.Body)
-        return ok and decoded or nil
+    if success and response.Success then
+        return safeJsonDecode(response.Body)
     end
     return nil
 end
@@ -168,8 +182,7 @@ function ServerAPI.getBots()
     if not response or not response.data then return {} end
     local success, decrypted = pcall(fastDecrypt, response.data, CONFIG.ENCRYPTION_KEY)
     if not success or not decrypted then return {} end
-    local ok, data = pcall(HttpService.JSONDecode, HttpService, decrypted)
-    return ok and data or {}
+    return safeJsonDecode(decrypted) or {}
 end
 
 function ServerAPI.addBot(userId)
@@ -184,7 +197,7 @@ end
 -- DISCORD WEBHOOK FUNCTION
 -- ===============================
 local function sendDiscordWebhook(animal, playerCount)
-    local request = syn and syn.request or http_request or (http and http.request) or (fluxus and fluxus.request) or request
+    local request = getRequestFunction()
     
     local embed = {
         title = "🎯 Valuable Animal Found!",
