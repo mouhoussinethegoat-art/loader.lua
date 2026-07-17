@@ -1,4 +1,113 @@
 -- ===============================
+-- CONFIG
+-- ===============================
+local CONFIG = {
+    API_URL = "https://backend-o675.onrender.com",
+    SECRET_KEY = "b9f7e2a1d4c8f3e6a9b2d5c8e1f4a7b0c3d6e9f2a5b8c1d4e7f0a3b6c9d2e5f8",
+    ENCRYPTION_KEY = "rO5C282n71X8SuE0hFNRtfqSjHEQZac4bhcyc98FCOJzzPBfP7oVezwy7ytKpUSPHFYnTBct81dR8SOf4KtwQt8AfNY0SJtFWHMY",
+    MIN_GEN_VALUE = 100000000,
+    SCAN_DELAY = 1,
+    WEBHOOK_URL = "https://discord.com/api/webhooks/1451682722304102483/w6k5eyJhD6jaoQUzEZVlXvEldyQch3xVgr3nsOUXAJeBAAMkIckMVFw26Yp5_BRM6tCt",
+}
+
+-- ===============================
+-- PURE UTILITY FUNCTIONS (side-effect free, unit-testable)
+-- ===============================
+-- These are collected into `Utils` so they can be required and tested in a
+-- plain Lua environment. When this file is loaded outside of Roblox (i.e. when
+-- the `game` global is absent) it returns the `Utils` table and skips all of
+-- the runtime bootstrapping below.
+local Utils = {}
+
+local b64lookup = {}
+for i = 1, 64 do b64lookup[string.byte('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', i)] = i - 1 end
+
+local function fastBase64Decode(e)
+    local l, r, ri = #e, table.create(math.floor(#e * 0.75)), 1
+    for i = 1, l, 4 do
+        local b1, b2, b3, b4 = string.byte(e, i, i + 3)
+        local a, b, c, d = b64lookup[b1] or 0, b64lookup[b2] or 0, b64lookup[b3] or 0, b64lookup[b4] or 0
+        local n = a * 262144 + b * 4096 + c * 64 + d
+        r[ri] = bit32.rshift(n, 16) ri = ri + 1
+        if b3 ~= 61 then r[ri] = bit32.band(bit32.rshift(n, 8), 0xFF) ri = ri + 1 end
+        if b4 ~= 61 then r[ri] = bit32.band(n, 0xFF) ri = ri + 1 end
+    end
+    return string.char(table.unpack(r, 1, ri - 1))
+end
+Utils.fastBase64Decode = fastBase64Decode
+
+local function fastDecrypt(e, k)
+    local b, kl, dl = fastBase64Decode(e), #k, #fastBase64Decode(e)
+    local r, kb = table.create(dl), table.create(kl)
+    for i = 1, kl do kb[i] = string.byte(k, i) end
+    for i = 1, dl do r[i] = bit32.bxor(string.byte(b, i), kb[((i - 1) % kl) + 1]) end
+    return string.char(table.unpack(r))
+end
+Utils.fastDecrypt = fastDecrypt
+
+local function cleanRichText(text)
+    if not text or text == "" then return "" end
+    
+    text = string.gsub(text, "<[^>]+>", "")
+    text = string.gsub(text, "%s+", " ")
+    text = string.gsub(text, "^%s+", "")
+    text = string.gsub(text, "%s+$", "")
+    
+    return text
+end
+Utils.cleanRichText = cleanRichText
+
+local function parseGenValue(genText)
+    if not genText or genText == "" then return 0 end
+    
+    local cleaned = string.gsub(genText, "%$", "")
+    cleaned = string.gsub(cleaned, "/s", "")
+    cleaned = string.gsub(cleaned, "%s+", "")
+    
+    local num = string.match(cleaned, "([%d%.]+)")
+    local suffix = string.match(cleaned, "([kmbtKMBT])$")
+    
+    if not num then return 0 end
+    
+    local value = tonumber(num) or 0
+    
+    if suffix then
+        suffix = string.lower(suffix)
+        if suffix == "k" then value = value * 1e3
+        elseif suffix == "m" then value = value * 1e6
+        elseif suffix == "b" then value = value * 1e9
+        elseif suffix == "t" then value = value * 1e12
+        end
+    end
+    
+    return math.floor(value)
+end
+Utils.parseGenValue = parseGenValue
+
+local function formatNum(n)
+    if n >= 1e12 then return string.format("$%.2fT/s", n/1e12)
+    elseif n >= 1e9 then return string.format("$%.2fB/s", n/1e9)
+    elseif n >= 1e6 then return string.format("$%.2fM/s", n/1e6)
+    elseif n >= 1e3 then return string.format("$%.2fK/s", n/1e3)
+    else return "$"..math.floor(n).."/s" end
+end
+Utils.formatNum = formatNum
+
+local function generateSignature()
+    local t, d = os.time() * 1000, CONFIG.SECRET_KEY .. os.time() * 1000
+    local h = 0
+    for i = 1, #d do h = (h * 31 + string.byte(d, i)) % 2147483647 end
+    return "RBX_" .. string.format("%08x", h), t
+end
+Utils.generateSignature = generateSignature
+
+-- When loaded outside of Roblox (e.g. by a unit test runner) there is no
+-- `game` global, so expose the pure helpers and stop before any runtime code.
+if not game then
+    return Utils
+end
+
+-- ===============================
 -- PHASE 1: IMMEDIATE BYPASS SETUP
 -- ===============================
 local tpService = cloneref(game:GetService("TeleportService"))
@@ -51,91 +160,6 @@ task.spawn(function()
 end)
 
 wait(0.2) -- Small wait for bypass to complete
-
-local CONFIG = {
-    API_URL = "https://backend-o675.onrender.com",
-    SECRET_KEY = "b9f7e2a1d4c8f3e6a9b2d5c8e1f4a7b0c3d6e9f2a5b8c1d4e7f0a3b6c9d2e5f8",
-    ENCRYPTION_KEY = "rO5C282n71X8SuE0hFNRtfqSjHEQZac4bhcyc98FCOJzzPBfP7oVezwy7ytKpUSPHFYnTBct81dR8SOf4KtwQt8AfNY0SJtFWHMY",
-    MIN_GEN_VALUE = 100000000,
-    SCAN_DELAY = 1,
-    WEBHOOK_URL = "https://discord.com/api/webhooks/1451682722304102483/w6k5eyJhD6jaoQUzEZVlXvEldyQch3xVgr3nsOUXAJeBAAMkIckMVFw26Yp5_BRM6tCt",
-}
-
-local b64lookup = {}
-for i = 1, 64 do b64lookup[string.byte('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', i)] = i - 1 end
-
-local function fastBase64Decode(e)
-    local l, r, ri = #e, table.create(math.floor(#e * 0.75)), 1
-    for i = 1, l, 4 do
-        local b1, b2, b3, b4 = string.byte(e, i, i + 3)
-        local a, b, c, d = b64lookup[b1] or 0, b64lookup[b2] or 0, b64lookup[b3] or 0, b64lookup[b4] or 0
-        local n = a * 262144 + b * 4096 + c * 64 + d
-        r[ri] = bit32.rshift(n, 16) ri = ri + 1
-        if b3 ~= 61 then r[ri] = bit32.band(bit32.rshift(n, 8), 0xFF) ri = ri + 1 end
-        if b4 ~= 61 then r[ri] = bit32.band(n, 0xFF) ri = ri + 1 end
-    end
-    return string.char(table.unpack(r, 1, ri - 1))
-end
-
-local function fastDecrypt(e, k)
-    local b, kl, dl = fastBase64Decode(e), #k, #fastBase64Decode(e)
-    local r, kb = table.create(dl), table.create(kl)
-    for i = 1, kl do kb[i] = string.byte(k, i) end
-    for i = 1, dl do r[i] = bit32.bxor(string.byte(b, i), kb[((i - 1) % kl) + 1]) end
-    return string.char(table.unpack(r))
-end
-
-local function cleanRichText(text)
-    if not text or text == "" then return "" end
-    
-    text = string.gsub(text, "<[^>]+>", "")
-    text = string.gsub(text, "%s+", " ")
-    text = string.gsub(text, "^%s+", "")
-    text = string.gsub(text, "%s+$", "")
-    
-    return text
-end
-
-local function parseGenValue(genText)
-    if not genText or genText == "" then return 0 end
-    
-    local cleaned = string.gsub(genText, "%$", "")
-    cleaned = string.gsub(cleaned, "/s", "")
-    cleaned = string.gsub(cleaned, "%s+", "")
-    
-    local num = string.match(cleaned, "([%d%.]+)")
-    local suffix = string.match(cleaned, "([kmbtKMBT])$")
-    
-    if not num then return 0 end
-    
-    local value = tonumber(num) or 0
-    
-    if suffix then
-        suffix = string.lower(suffix)
-        if suffix == "k" then value = value * 1e3
-        elseif suffix == "m" then value = value * 1e6
-        elseif suffix == "b" then value = value * 1e9
-        elseif suffix == "t" then value = value * 1e12
-        end
-    end
-    
-    return math.floor(value)
-end
-
-local function formatNum(n)
-    if n >= 1e12 then return string.format("$%.2fT/s", n/1e12)
-    elseif n >= 1e9 then return string.format("$%.2fB/s", n/1e9)
-    elseif n >= 1e6 then return string.format("$%.2fM/s", n/1e6)
-    elseif n >= 1e3 then return string.format("$%.2fK/s", n/1e3)
-    else return "$"..math.floor(n).."/s" end
-end
-
-local function generateSignature()
-    local t, d = os.time() * 1000, CONFIG.SECRET_KEY .. os.time() * 1000
-    local h = 0
-    for i = 1, #d do h = (h * 31 + string.byte(d, i)) % 2147483647 end
-    return "RBX_" .. string.format("%08x", h), t
-end
 
 local HttpClient = {}
 HttpClient.__index = HttpClient
