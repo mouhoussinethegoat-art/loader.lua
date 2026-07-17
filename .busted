@@ -1,8 +1,0 @@
-return {
-    default = {
-        lpath = "./?.lua;./?/init.lua",
-        ["coverage"] = false,
-        verbose = true,
-        pattern = "_spec",
-    },
-}

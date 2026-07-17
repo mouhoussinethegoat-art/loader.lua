@@ -1,4 +1,0 @@
-return {
-    include = { "loader" },
-    exclude = { "spec" },
-}
