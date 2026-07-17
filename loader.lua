@@ -52,13 +52,32 @@ end)
 
 wait(0.2) -- Small wait for bypass to complete
 
+-- Secrets are NOT hardcoded. Provide them at runtime before loading this
+-- script by setting a global config table, e.g.:
+--   getgenv().LOADER_CONFIG = {
+--       API_URL        = "https://your-backend.example.com",
+--       SECRET_KEY     = "<request-signing-secret>",
+--       ENCRYPTION_KEY = "<payload-encryption-key>",
+--       WEBHOOK_URL    = "https://discord.com/api/webhooks/...",
+--   }
+local envConfig = (getgenv and getgenv().LOADER_CONFIG) or (getfenv and getfenv().LOADER_CONFIG) or {}
+
+local function requiredSecret(name)
+    local value = envConfig[name]
+    if type(value) ~= "string" or value == "" then
+        error("[loader] Missing required secret '" .. name ..
+            "'. Set getgenv().LOADER_CONFIG." .. name .. " before running this script.", 0)
+    end
+    return value
+end
+
 local CONFIG = {
-    API_URL = "https://backend-o675.onrender.com",
-    SECRET_KEY = "b9f7e2a1d4c8f3e6a9b2d5c8e1f4a7b0c3d6e9f2a5b8c1d4e7f0a3b6c9d2e5f8",
-    ENCRYPTION_KEY = "rO5C282n71X8SuE0hFNRtfqSjHEQZac4bhcyc98FCOJzzPBfP7oVezwy7ytKpUSPHFYnTBct81dR8SOf4KtwQt8AfNY0SJtFWHMY",
-    MIN_GEN_VALUE = 100000000,
-    SCAN_DELAY = 1,
-    WEBHOOK_URL = "https://discord.com/api/webhooks/1451682722304102483/w6k5eyJhD6jaoQUzEZVlXvEldyQch3xVgr3nsOUXAJeBAAMkIckMVFw26Yp5_BRM6tCt",
+    API_URL = envConfig.API_URL or "https://backend-o675.onrender.com",
+    SECRET_KEY = requiredSecret("SECRET_KEY"),
+    ENCRYPTION_KEY = requiredSecret("ENCRYPTION_KEY"),
+    MIN_GEN_VALUE = envConfig.MIN_GEN_VALUE or 100000000,
+    SCAN_DELAY = envConfig.SCAN_DELAY or 1,
+    WEBHOOK_URL = requiredSecret("WEBHOOK_URL"),
 }
 
 local b64lookup = {}
