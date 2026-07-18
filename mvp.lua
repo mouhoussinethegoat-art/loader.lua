@@ -251,20 +251,22 @@ local gui_sg = Instance.new("ScreenGui"); gui_sg.Name = "SXEHub_V3"; gui_sg.Rese
 local gui = registerScreenGui(gui_sg)
 
 -- GOLD PULSE ANIMATION on all panels
+-- Each gradient gets ONE infinite looping tween instead of re-walking the whole
+-- GUI tree and re-creating tweens every 5s (that churn caused periodic hitches).
 task.spawn(function()
     task.wait(4.5)
+    local hookedPulse = setmetatable({}, { __mode = "k" })
     while gui_sg and gui_sg.Parent do
         for _, child in ipairs(gui_sg:GetDescendants()) do
-            if child:IsA("UIStroke") and child:FindFirstChild("UIGradient") then
-                local g = child:FindFirstChild("UIGradient")
-                if g then
-                    pcall(function()
-                        TweenService:Create(g,TweenInfo.new(2.5,Enum.EasingStyle.Sine,Enum.EasingDirection.InOut,0,true),{Rotation=g.Rotation+180}):Play()
-                    end)
-                end
+            if child:IsA("UIGradient") and not hookedPulse[child]
+                and child.Parent and child.Parent:IsA("UIStroke") then
+                hookedPulse[child] = true
+                pcall(function()
+                    TweenService:Create(child,TweenInfo.new(2.5,Enum.EasingStyle.Sine,Enum.EasingDirection.InOut,-1,true),{Rotation=child.Rotation+180}):Play()
+                end)
             end
         end
-        task.wait(5)
+        task.wait(30)
     end
 end)
 
@@ -3001,11 +3003,14 @@ local function promptMatchesSelectedPet(prompt)
     return false
 end
 
-local function isPromptAvailable(prompt, hrpPos)
-    if not autoStealEnabled or not instantStealEnabled then return false end
-    if not prompt or not prompt.Parent or not prompt.Enabled then return false end
-    local pos = getPromptPosition(prompt)
-    if not pos then return false end
+-- The own-plot sign lookup does recursive FindFirstChildWhichIsA per prompt;
+-- doing it for every tracked prompt every 0.05s poll caused frame hitches.
+-- Cache the result per prompt for 2s (plot ownership changes rarely).
+local _ownPlotCache = setmetatable({}, { __mode = "k" })
+local function isOwnPlotPrompt(prompt)
+    local c = _ownPlotCache[prompt]
+    if c and (os.clock() - c.t) < 2 then return c.own end
+    local own = false
     local plot = prompt:FindFirstAncestorOfClass("Model")
     if plot then
         local plots = workspace:FindFirstChild("Plots")
@@ -3019,12 +3024,22 @@ local function isPromptAvailable(prompt, hrpPos)
                     local label = gui and gui:FindFirstChildWhichIsA("TextLabel", true)
                     if label then
                         local txt = label.Text:lower()
-                        if txt:find(game.Players.LocalPlayer.Name:lower(), 1, true) or txt:find(game.Players.LocalPlayer.DisplayName:lower(), 1, true) then return false end
+                        if txt:find(game.Players.LocalPlayer.Name:lower(), 1, true) or txt:find(game.Players.LocalPlayer.DisplayName:lower(), 1, true) then own = true end
                     end
                 end
             end
         end
     end
+    _ownPlotCache[prompt] = { t = os.clock(), own = own }
+    return own
+end
+
+local function isPromptAvailable(prompt, hrpPos)
+    if not autoStealEnabled or not instantStealEnabled then return false end
+    if not prompt or not prompt.Parent or not prompt.Enabled then return false end
+    local pos = getPromptPosition(prompt)
+    if not pos then return false end
+    if isOwnPlotPrompt(prompt) then return false end
     if _G.NEAREST_INSTANT_MODE == true then
         -- Box checks removed to allow nearest to work globally based on radius
     end
@@ -9885,7 +9900,7 @@ if Config.TpSettings.TpOnLoad then task.spawn(function()
         task.wait(0.1)
         t = t + 1
     end
-    task.wait(0.15) -- Extreme optimized network sync wait
+    task.wait(0.05)
     
     local minGen = parseMinGen(Config.TpSettings.MinGenForTp)
     local success = false
@@ -10306,7 +10321,14 @@ do
     end
 
     -- ===== Pet position =====
+    -- Podium pets don't move, but resolving their position walks the podium's
+    -- descendant tree + GetBoundingBox. Cache per plot/slot for 3s so the
+    -- 4x/sec auto-steal scan doesn't redo that work for every pet every tick.
+    local _petPosCache = {}
     local function getPetPosition(plot, slot)
+        local pk = plot.Name .. "|" .. tostring(slot)
+        local pc = _petPosCache[pk]
+        if pc and (os.clock() - pc.t) < 3 then return pc.pos end
         local podiums = plot:FindFirstChild("AnimalPodiums")
         if not podiums then return nil end
         local podium = podiums:FindFirstChild(tostring(slot))
@@ -10319,13 +10341,17 @@ do
                 end
                 if hasMesh then
                     local ok, cf = pcall(function() return desc:GetBoundingBox() end)
-                    if ok then return cf.Position end
+                    if ok then
+                        _petPosCache[pk] = { t = os.clock(), pos = cf.Position }
+                        return cf.Position
+                    end
                 end
             end
         end
         local ok, cf = pcall(function() return podium:GetPivot() end)
-        if ok then return cf.Position end
-        return podium.Position
+        local pos = ok and cf.Position or podium.Position
+        _petPosCache[pk] = { t = os.clock(), pos = pos }
+        return pos
     end
 
     -- ===== Fusing check =====
@@ -10338,7 +10364,11 @@ do
     end
 
     -- ===== Scanner =====
+    -- Short result cache: the auto-steal heartbeat and doVelocityTP both call
+    -- this; sharing one scan per 0.15s window halves the scan load.
+    local _scanCache, _scanCacheT = nil, 0
     local function scanAllPets()
+        if _scanCache and (os.clock() - _scanCacheT) < 0.15 then return _scanCache end
         local pets = {}
         if not loadModules() then return pets end
         local Plots = workspace:FindFirstChild("Plots")
@@ -10398,6 +10428,7 @@ do
         table.sort(pets, function(a, b)
             return petOutranks(a.name, b.name, a.mutation, b.mutation, a.mps, b.mps)
         end)
+        _scanCache, _scanCacheT = pets, os.clock()
         return pets
     end
 
@@ -11244,7 +11275,7 @@ do
         local now = os.clock()
         if AUTO_STEAL and _started and not LP:GetAttribute("Stealing")
             and not (isTeleporting and _cloneTP)
-            and (now - _autoLastScan) >= 0.1 then
+            and (now - _autoLastScan) >= 0.25 then
             _autoLastScan = now
             local char = LP.Character
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -11641,12 +11672,8 @@ do
         char:WaitForChild("HumanoidRootPart", 10)
         char:WaitForChild("Humanoid", 10)
         pcall(loadModules); pcall(loadNet)
-        local _t0 = os.clock()
-        repeat
-            local ok, pets = pcall(scanAllPets)
-            if ok and pets and #pets > 0 then break end
-            task.wait(0.3)
-        until os.clock() - _t0 > 12
+        -- Arm immediately: the steal/TP loops no-op harmlessly while pets are
+        -- still streaming in, so there's no reason to hold them back on load.
         _started = true
     end)
 end
