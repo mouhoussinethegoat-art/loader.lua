@@ -11072,12 +11072,20 @@ do
         local data = InternalStealCache[prompt]
         if not data or not data.ready then return false end
         data.ready = false
+        -- Match the prompt's real hold requirement (+ margin) instead of the fixed
+        -- 1.3s: shorter prompts complete sooner, longer prompts no longer under-hold.
+        -- Falls back to the legacy duration when the prompt reports 0/none.
+        local holdDur = STEAL_HOLD_DURATION
+        pcall(function()
+            local hd = prompt.HoldDuration
+            if hd and hd > 0 then holdDur = hd + 0.1 end
+        end)
         _stealHoldStart = tick()
         _stealHoldActive = true
         _G.SXE_StealStatus = _G.SXE_StealStatus or {}
         _G.SXE_StealStatus.active = true
         _G.SXE_StealStatus.start = _stealHoldStart
-        _G.SXE_StealStatus.duration = STEAL_HOLD_DURATION
+        _G.SXE_StealStatus.duration = holdDur
 
         task.spawn(function()
             for _, fn in ipairs(data.holdCallbacks) do task.spawn(fn) end
@@ -11096,7 +11104,7 @@ do
                     end
                 end
             end)
-            local remain = STEAL_HOLD_DURATION - (tick() - _stealHoldStart)
+            local remain = holdDur - (tick() - _stealHoldStart)
             if remain > 0 then task.wait(remain) end
             if prompt and prompt.Parent then
                 for _, fn in ipairs(data.triggerCallbacks) do task.spawn(fn) end
@@ -11205,6 +11213,12 @@ do
         _stealTarget2 = pet
         _G.SXE_StealStatus = _G.SXE_StealStatus or {}
         _G.SXE_StealStatus.target = pet
+        -- Pre-harvest the prompt's callbacks now (getconnections is slow) so the
+        -- first in-range fire is instant instead of paying the cost at fire time.
+        task.spawn(function()
+            local ok, prompt = pcall(findStealPrompt, pet)
+            if ok and prompt and prompt.Parent then pcall(buildStealCallbacks, prompt) end
+        end)
     end
     local function disarmSteal()
         _stealTarget = nil
@@ -11271,8 +11285,32 @@ do
                             best = _pickByMode(nc)
                         end
                     end
+                    -- Nearest-mode hysteresis: stick with the current target unless the
+                    -- new pick is meaningfully closer, so two near-equidistant pets
+                    -- don't thrash the armed target back and forth.
+                    if best and _stealTarget and not _samePet(best, _stealTarget)
+                        and ((Config and Config.StealMode) or "Priority") == "Nearest" then
+                        local cur = _petStillExists(_stealTarget, pets)
+                        if cur then
+                            local cp = findStealPrompt(cur)
+                            local cpp = cp and cp.Parent
+                            local curPos = (cpp and cpp:IsA("BasePart") and cpp.Position)
+                                or (cpp and cpp.Parent and cpp.Parent:IsA("BasePart") and cpp.Parent.Position)
+                            local bp = findStealPrompt(best)
+                            local bpp = bp and bp.Parent
+                            local bestPos = (bpp and bpp:IsA("BasePart") and bpp.Position)
+                                or (bpp and bpp.Parent and bpp.Parent:IsA("BasePart") and bpp.Parent.Position)
+                            if curPos and bestPos then
+                                local curD = (hrp.Position - curPos).Magnitude
+                                local newD = (hrp.Position - bestPos).Magnitude
+                                if newD > curD - 6 then best = cur end
+                            end
+                        end
+                    end
                     if best then
-                        if not _samePet(best, _stealTarget) then armSteal(best) end
+                        -- Never swap targets mid-hold: switching while the steal hold is
+                        -- in progress cancels it and wastes the whole hold.
+                        if not _stealHoldActive and not _samePet(best, _stealTarget) then armSteal(best) end
                     elseif _stealTarget and not _stealHoldActive then
                         disarmSteal()
                     end
@@ -11304,12 +11342,15 @@ do
             or (pp and pp.Parent and pp.Parent:IsA("BasePart") and pp.Parent.Position)
         local _inCloneTP = isTeleporting and _cloneTP and _cloneFired
         if not _inCloneTP and ppPos and (hrp.Position - ppPos).Magnitude > STEAL_PROXIMITY then return end
-        local oldMax
+        local oldMax, oldLOS
         pcall(function() oldMax = prompt.MaxActivationDistance end)
+        pcall(function() oldLOS = prompt.RequiresLineOfSight end)
         pcall(function() prompt.MaxActivationDistance = math.huge end)
+        pcall(function() prompt.RequiresLineOfSight = false end)
         buildStealCallbacks(prompt)
         if InternalStealCache[prompt] then executeStealAsync(prompt) end
         pcall(function() if oldMax ~= nil then prompt.MaxActivationDistance = oldMax end end)
+        pcall(function() if oldLOS ~= nil then prompt.RequiresLineOfSight = oldLOS end end)
     end)
 
     -- ===== Main TP function (1:1 xentp.lua doVelocityTP) =====
