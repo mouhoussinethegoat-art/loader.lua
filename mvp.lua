@@ -753,7 +753,7 @@ Config = {
         RagdollTP=false, FPSWait=false, FlyTP=false, FlyTPSpeed=160, FlyTPCloseSpeed=75,
         GrabbleTP=false, GrabbleTPSpeed=230,
         TpOnLoad=false, MinGenForTp="", MinGenForGrab="",
-        BrainrotCarpet=false,
+        BrainrotCarpet=false, TpDebug=false,
     },
     PriorityList=priorityList,
     RemovedFromPriority={},
@@ -1076,6 +1076,7 @@ local function initToggles()
     setToggle("Dark Mode", Config.DarkMode, true)
     setToggle("DarkMode", Config.DarkMode, true)
     setToggle("Grabble TP", Config.TpSettings.GrabbleTP or false, true)
+    _G.SXE_TPDebug = Config.TpSettings.TpDebug or false
 end
 
 loadConfig()
@@ -9244,6 +9245,12 @@ function loadTab(tabName)
             end
         end)
         makeMainToggle(mainBody,"Carpet to Brainrot",Config.TpSettings.BrainrotCarpet,function(on) Config.TpSettings.BrainrotCarpet=on; saveConfig() end)
+        makeMainToggle(mainBody,"TP Debug",Config.TpSettings.TpDebug,function(on)
+            Config.TpSettings.TpDebug=on
+            _G.SXE_TPDebug=on
+            saveConfig()
+            ShowNotification("TP DEBUG", on and "Route/stage overlay ON" or "OFF")
+        end)
 
         makeMainButton(mainBody, "Tp Speed", function()
             if tpSpeedSettingsPanel.Visible then closeAnim(tpSpeedSettingsPanel) else openAnim(tpSpeedSettingsPanel) end
@@ -10469,15 +10476,100 @@ do
         return best, bestKey
     end
 
-    -- ===== Viz =====
+    -- ===== Viz / TP Debug =====
+    -- Opt-in visualizer (toggle "TP Debug"). It ONLY draws cosmetic markers and a
+    -- status label so you can see how the teleport paths -- it never moves the
+    -- character or changes any TP behavior. Enabled via _G.SXE_TPDebug.
     local _vizParts = {}
     local function clearViz()
         for _, p in ipairs(_vizParts) do if p and p.Parent then p:Destroy() end end
         table.clear(_vizParts)
     end
+
+    local function _vizMakePart(props)
+        local p = Instance.new("Part")
+        p.Anchored = true
+        p.CanCollide = false
+        p.CanQuery = false
+        p.CanTouch = false
+        p.CastShadow = false
+        p.Material = Enum.Material.Neon
+        for k, v in pairs(props) do p[k] = v end
+        p.Parent = workspace
+        _vizParts[#_vizParts + 1] = p
+        return p
+    end
+
     local function vizPath(fromPos, waypoints)
-        -- Pathfinder lines/dots disabled (user request: no lines).
-        return
+        if not _G.SXE_TPDebug then return end
+        clearViz()
+        if not waypoints or #waypoints == 0 then return end
+        local pts = { fromPos }
+        for _, wp in ipairs(waypoints) do pts[#pts + 1] = wp end
+        for i = 1, #pts do
+            local color
+            if i == 1 then color = Color3.fromRGB(0, 255, 120)          -- start = green
+            elseif i == #pts then color = Color3.fromRGB(255, 40, 40)   -- goal = red
+            else color = Color3.fromRGB(255, 210, 0) end                -- waypoint = yellow
+            _vizMakePart({
+                Shape = Enum.PartType.Ball,
+                Size = Vector3.new(2.2, 2.2, 2.2),
+                Color = color,
+                Transparency = 0.15,
+                Position = pts[i],
+            })
+            if i > 1 then
+                local a, b = pts[i - 1], pts[i]
+                local dist = (b - a).Magnitude
+                if dist > 0.05 then
+                    _vizMakePart({
+                        Shape = Enum.PartType.Cylinder,
+                        Size = Vector3.new(dist, 0.35, 0.35),
+                        Color = Color3.fromRGB(0, 180, 255),           -- route line = blue
+                        Transparency = 0.35,
+                        CFrame = CFrame.lookAt((a + b) / 2, b) * CFrame.Angles(0, math.rad(90), 0),
+                    })
+                end
+            end
+        end
+    end
+
+    -- On-screen status HUD describing the current teleport stage. Purely a text
+    -- readout -- no gameplay effect.
+    local _tpDbgGui, _tpDbgLabel
+    local function _tpDebug(stage, detail)
+        if not _G.SXE_TPDebug then
+            if _tpDbgGui then _tpDbgGui.Enabled = false end
+            return
+        end
+        if not _tpDbgGui or not _tpDbgGui.Parent then
+            local pg = LP:FindFirstChildOfClass("PlayerGui")
+            if not pg then return end
+            _tpDbgGui = Instance.new("ScreenGui")
+            _tpDbgGui.Name = "SXE_TPDebugHUD"
+            _tpDbgGui.ResetOnSpawn = false
+            _tpDbgGui.IgnoreGuiInset = true
+            _tpDbgGui.DisplayOrder = 9999999
+            _tpDbgGui.Parent = pg
+            _tpDbgLabel = Instance.new("TextLabel")
+            _tpDbgLabel.Size = UDim2.new(0, 340, 0, 46)
+            _tpDbgLabel.Position = UDim2.new(0, 12, 0, 90)
+            _tpDbgLabel.BackgroundColor3 = Color3.fromRGB(10, 10, 10)
+            _tpDbgLabel.BackgroundTransparency = 0.25
+            _tpDbgLabel.TextColor3 = Color3.fromRGB(0, 255, 140)
+            _tpDbgLabel.Font = Enum.Font.Code
+            _tpDbgLabel.TextSize = 14
+            _tpDbgLabel.TextXAlignment = Enum.TextXAlignment.Left
+            _tpDbgLabel.TextWrapped = true
+            _tpDbgLabel.Text = ""
+            local pad = Instance.new("UIPadding")
+            pad.PaddingLeft = UDim.new(0, 8); pad.PaddingRight = UDim.new(0, 8)
+            pad.Parent = _tpDbgLabel
+            local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 6); c.Parent = _tpDbgLabel
+            _tpDbgLabel.Parent = _tpDbgGui
+        end
+        _tpDbgGui.Enabled = true
+        _tpDbgLabel.Text = "[TP DEBUG] " .. tostring(stage) .. (detail and ("\n" .. tostring(detail)) or "")
     end
 
     -- ===== Movement =====
@@ -10743,11 +10835,15 @@ do
     end
 
     local function computeRoute(fromPos, toPos, facingDir)
-        if _clear(fromPos, toPos) then return { toPos } end
+        if _clear(fromPos, toPos) then
+            _tpDebug("Pathfinding", string.format("direct line clear (%.0f studs)", (toPos - fromPos).Magnitude))
+            return { toPos }
+        end
 
         local key = _cacheKey(fromPos, toPos, facingDir)
         local cached = _routeCache[key]
         if cached and (os.clock() - cached.t) < 0.4 then
+            _tpDebug("Pathfinding", string.format("cache hit (%d waypoints)", #cached.route))
             return table.clone(cached.route)
         end
 
@@ -10760,6 +10856,7 @@ do
         -- Try each agent profile until one yields waypoints. Partial solutions
         -- (ClosestNoPath) are accepted too so we still travel as far as possible.
         local waypoints
+        local usedRadius, fullSolve = nil, false
         for _, agent in ipairs(_AGENTS) do
             local path = PathfindingService:CreatePath(agent)
             local ok = pcall(function() path:ComputeAsync(groundFrom, groundTo) end)
@@ -10769,7 +10866,9 @@ do
                     local wps = path:GetWaypoints()
                     if wps and #wps > 0 then
                         waypoints = wps
-                        if status == Enum.PathStatus.Success then break end
+                        usedRadius = agent.AgentRadius
+                        fullSolve = (status == Enum.PathStatus.Success)
+                        if fullSolve then break end
                     end
                 end
             end
@@ -10790,6 +10889,12 @@ do
         route[#route + 1] = toPos
 
         _routeCache[key] = { route = table.clone(route), t = os.clock() }
+        if waypoints then
+            _tpDebug("Pathfinding", string.format("%s solve r=%s -> %d waypoints",
+                fullSolve and "full" or "partial", tostring(usedRadius), #route))
+        else
+            _tpDebug("Pathfinding", string.format("no nav path -> %d fallback waypoints", #route))
+        end
         return route
     end
 
@@ -11253,6 +11358,7 @@ do
 
         -- CONVEYOR
         if pet.conveyor then
+            _tpDebug("Conveyor chase", petName .. " (tracking moving pet)")
             local model = pet.model
             local maxHP = hum.MaxHealth
             hum.Health = maxHP
@@ -11288,6 +11394,7 @@ do
 
         -- FIRST FLOOR
         if petPos.Y <= 8.9 and isPlotUnlocked(pet.plot) then
+            _tpDebug("First-floor TP", petName .. " -> walk route to base")
             local maxHP = hum.MaxHealth
             hum.Health = maxHP
             local healConn = RunService.Heartbeat:Connect(function()
@@ -11315,6 +11422,7 @@ do
         end
 
         -- SKY CLONE-TP
+        _tpDebug("Sky clone-TP", petName .. " -> clone + ramp to upper floor")
         _cloneTP = true
         disarmSteal()
 
