@@ -11041,10 +11041,27 @@ do
         elseif h >= 11 and h <= 23.15 then targetY = 14.5
         elseif h >= -6.9 and h <= 8.9 then targetY = -4 end
         local _to = Vector3.new(petPos.X, targetY, petPos.Z)
+        -- Land BEHIND the brainrot relative to the approach side: overshoot its
+        -- spot a few studs along the approach direction so the character ends up
+        -- on its far side instead of stopping between the entry point and it.
+        -- Only applied when the overshoot spot isn't blocked by geometry.
+        local _glideGoal = petPos
+        do
+            local flat = Vector3.new(petPos.X - hrp.Position.X, 0, petPos.Z - hrp.Position.Z)
+            if flat.Magnitude > 0.5 then
+                local dir = flat.Unit
+                local behind = _to + dir * 4.5
+                if _clear(_to + Vector3.new(0, 2, 0), behind + Vector3.new(0, 2, 0)) then
+                    _to = behind
+                    _glideGoal = petPos + dir * 4.5
+                    _tpDebug("Behind approach", "landing 4.5 studs past the brainrot")
+                end
+            end
+        end
         if Config.TpSettings and Config.TpSettings.BrainrotCarpet then
             -- Carpet to Brainrot: after the clone/grabble TP into the base, glide on
             -- the carpet straight to the pet (uses live Walk To Brainrot Speed).
-            carpetGlideTo(petPos)
+            carpetGlideTo(_glideGoal)
         else
             local _route = computeRoute(hrp.Position, _to, nil)
             if not _route or #_route == 0 then _route = { _to } end
@@ -11059,7 +11076,7 @@ do
             local _feetY = _platPos.Y - 3
             local _plat = Instance.new("Part")
             _plat.Name = "SXETempPlatform"; _plat.Size = Vector3.new(8, 1, 8)
-            _plat.Position = Vector3.new(petPos.X, _feetY - 1.5, petPos.Z)
+            _plat.Position = Vector3.new(_platPos.X, _feetY - 1.5, _platPos.Z)
             _plat.Anchored = true; _plat.CanCollide = false; pcall(makeOneWay, _plat); _plat.Transparency = 1
             _plat.Material = Enum.Material.SmoothPlastic; _plat.Parent = workspace
             task.spawn(function()
@@ -11475,6 +11492,17 @@ do
             carpetEngage()
             vZero(hrp)
             local _to = Vector3.new(petPos.X, -4, petPos.Z)
+            do
+                -- Same behind-the-brainrot landing as goToBrainrot: overshoot a few
+                -- studs along the approach direction when the spot is clear.
+                local flat = Vector3.new(petPos.X - hrp.Position.X, 0, petPos.Z - hrp.Position.Z)
+                if flat.Magnitude > 0.5 then
+                    local behind = _to + flat.Unit * 4.5
+                    if _clear(_to + Vector3.new(0, 2, 0), behind + Vector3.new(0, 2, 0)) then
+                        _to = behind
+                    end
+                end
+            end
             local _faceDir
             do
                 local idx = getClosestBaseIdx(petPos)
