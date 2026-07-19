@@ -5,7 +5,13 @@
 -- ===============================
 
 local Players = game:GetService("Players")
+
+-- Wait for the LocalPlayer to exist (script may run before the player loads).
 local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait()
+    LocalPlayer = Players.LocalPlayer
+end
 
 -- ===============================
 -- CORE: strip animations from a character
