@@ -6801,21 +6801,6 @@ local espPlayerEnabled = false
 local espPlayerConnections = {}
 local espPlayerHighlights = {}
 
-local function _espGetMVPPetForOwner(ownerName)
-    -- Busca el mejor pet de un owner en SharedState.AllAnimalsCache
-    local cache = SharedState and SharedState.AllAnimalsCache
-    if not cache then return nil end
-    local best = nil
-    for _, pet in ipairs(cache) do
-        if pet.owner == ownerName then
-            if not best or (pet.genValue or 0) > (best.genValue or 0) then
-                best = pet
-            end
-        end
-    end
-    return best
-end
-
 local function _espMakeBillboard(plr)
     if not plr.Character then return end
     local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
@@ -6842,18 +6827,18 @@ local function _espMakeBillboard(plr)
     hl.OutlineTransparency = 0.0
     hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
 
-    -- BillboardGui (nombre + MVP pet)
+    -- BillboardGui (solo el nombre)
     local bb = Instance.new("BillboardGui")
     bb.Name = "SXEEspBB_" .. plr.Name
     bb.Adornee = hrp
     bb.AlwaysOnTop = true
-    bb.Size = UDim2.new(0, 180, 0, 44)
+    bb.Size = UDim2.new(0, 180, 0, 22)
     bb.StudsOffset = Vector3.new(0, 3.2, 0)
     bb.ResetOnSpawn = false
     bb.Parent = hlHolder
 
     local nameLbl = Instance.new("TextLabel", bb)
-    nameLbl.Size = UDim2.new(1, 0, 0.5, 0)
+    nameLbl.Size = UDim2.new(1, 0, 1, 0)
     nameLbl.BackgroundTransparency = 1
     nameLbl.Text = plr.Name
     nameLbl.Font = Enum.Font.GothamBlack
@@ -6862,30 +6847,12 @@ local function _espMakeBillboard(plr)
     nameLbl.TextStrokeTransparency = 0.3
     nameLbl.TextXAlignment = Enum.TextXAlignment.Center
 
-    local petLbl = Instance.new("TextLabel", bb)
-    petLbl.Size = UDim2.new(1, 0, 0.5, 0)
-    petLbl.Position = UDim2.new(0, 0, 0.5, 0)
-    petLbl.BackgroundTransparency = 1
-    petLbl.Text = "..."
-    petLbl.Font = Enum.Font.GothamBold
-    petLbl.TextSize = 11
-    petLbl.TextColor3 = Color3.fromRGB(200, 255, 180)
-    petLbl.TextStrokeTransparency = 0.4
-    petLbl.TextXAlignment = Enum.TextXAlignment.Center
+    espPlayerHighlights[plr] = { billboard = hlHolder, highlight = hl }
 
-    espPlayerHighlights[plr] = { billboard = hlHolder, highlight = hl, petLbl = petLbl }
-
-    -- Actualizar label de pet cada 2s
+    -- Re-adjuntar el billboard si el player respawnea
     local conn = RunService.Heartbeat:Connect(function()
         if not espPlayerEnabled then return end
         if not plr.Parent then return end
-        local pet = _espGetMVPPetForOwner(plr.Name)
-        if pet then
-            petLbl.Text = (pet.name or "?") .. " " .. (pet.genText or "")
-        else
-            petLbl.Text = ""
-        end
-        -- Si el character cambio, re-adjuntar
         if plr.Character then
             local newHrp = plr.Character:FindFirstChild("HumanoidRootPart")
             if newHrp and bb.Adornee ~= newHrp then
@@ -7029,9 +6996,9 @@ local function _espApplyBaseOwner(ownerName)
     -- Highlight sobre el personaje del owner
     local hl = Instance.new("Highlight", holder)
     hl.Adornee = char
-    hl.FillColor = Color3.fromRGB(255, 220, 0)
+    hl.FillColor = Color3.fromRGB(255, 40, 40)
     hl.FillTransparency = 0.5
-    hl.OutlineColor = Color3.fromRGB(255, 255, 0)
+    hl.OutlineColor = Color3.fromRGB(255, 0, 0)
     hl.OutlineTransparency = 0.0
     hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
 
@@ -7048,7 +7015,7 @@ local function _espApplyBaseOwner(ownerName)
     nameLbl.Text = ownerName
     nameLbl.Font = Enum.Font.GothamBlack
     nameLbl.TextSize = 14
-    nameLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+    nameLbl.TextColor3 = Color3.fromRGB(255, 60, 60)
     nameLbl.TextStrokeTransparency = 0.3
     nameLbl.TextXAlignment = Enum.TextXAlignment.Center
 
@@ -7059,7 +7026,7 @@ local function _espApplyBaseOwner(ownerName)
     tagLbl.Text = "BASE OWNER"
     tagLbl.Font = Enum.Font.GothamBlack
     tagLbl.TextSize = 12
-    tagLbl.TextColor3 = Color3.fromRGB(255, 220, 0)
+    tagLbl.TextColor3 = Color3.fromRGB(255, 40, 40)
     tagLbl.TextStrokeTransparency = 0.2
     tagLbl.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
     tagLbl.TextXAlignment = Enum.TextXAlignment.Center
@@ -7077,6 +7044,8 @@ local function enableESPBaseOwner()
 
         local plot = _espGetPlotUnderPlayer()
         local ownerName = _espGetPlotOwnerName(plot)
+        -- no marcar al jugador local cuando está en su propia base
+        if ownerName == LocalPlayer.Name then ownerName = nil end
 
         if ownerName == lastOwnerName then
             -- Si el owner no cambió pero el holder fue destruido (respawn/teleport), re-aplicar
