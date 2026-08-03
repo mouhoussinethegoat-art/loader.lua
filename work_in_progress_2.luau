@@ -207,6 +207,8 @@ local DefaultConfig = {
     InstantCloneKey = "V",
     ClickToAPKey = "NONE",
     DropBrainrotKey = "G",
+    ResetKey = "X",
+    apBlacklist = {},
     AntiBeeDisco = true,
     PlaceboScreenEnabled = true,
     PlaceboScreenSeconds = 2.5,
@@ -294,6 +296,7 @@ local Theme = {
     Accent1=Color3.fromRGB(255,255,255), Accent2=Color3.fromRGB(220,220,220),
     TextPrimary=Color3.fromRGB(255,255,255), TextSecondary=Color3.fromRGB(180,180,180),
     Success=Color3.fromRGB(52,211,153), Error=Color3.fromRGB(248,113,113),
+    BlacklistHover=Color3.fromRGB(70,30,30), BlacklistLeave=Color3.fromRGB(40,24,24),
 }
 local function ShowNotification(title, text)
     local old = PlayerGui:FindFirstChild("MiniNotif"); if old then old:Destroy() end
@@ -4856,6 +4859,96 @@ end
 _G.dropBrainrot = dropBrainrot
 
 
+-- ============================================================
+-- INSTANT RESET (void CFrame method -- no remotes, no hooks)
+-- ============================================================
+-- The character is shoved far outside the map so the server's own out-of-bounds
+-- check kills and respawns it. A Heartbeat re-applies the CFrame until the
+-- respawn lands, otherwise the server's position correction pulls the character
+-- back before the check fires. Bound to Config.ResetKey and to the native
+-- Esc -> Reset button.
+instaResetCooldown = false
+local _voidResetCFrame = CFrame.new(1000003.56, 999999.69, 8.17)
+function instantReset()
+    if instaResetCooldown then return end
+    instaResetCooldown = true
+    task.spawn(function()
+        pcall(function()
+            local lp = LocalPlayer
+            local Character = lp.Character
+            if not Character then return end
+            local HumanoidRootPart = Character:FindFirstChild("HumanoidRootPart")
+            local Humanoid = Character:FindFirstChildOfClass("Humanoid")
+            if not HumanoidRootPart or not Humanoid then return end
+
+            -- Hold the carpet through the reset so the respawn keeps it equipped
+            local backpack = lp:FindFirstChildOfClass("Backpack")
+            local carpet = (backpack and (backpack:FindFirstChild("Flying Carpet") or backpack:FindFirstChild("FlyingCarpet")))
+                or Character:FindFirstChild("Flying Carpet")
+                or Character:FindFirstChild("FlyingCarpet")
+            if carpet then carpet.Parent = Character end
+
+            -- Freeze the camera briefly so the void TP doesn't disorient
+            local cam = Workspace.CurrentCamera
+            if cam then
+                cam.CameraType = Enum.CameraType.Scriptable
+                task.delay(0.6, function()
+                    pcall(function()
+                        local c = Workspace.CurrentCamera
+                        if not c then return end
+                        c.CameraType = Enum.CameraType.Custom
+                        local newChar = lp.Character
+                        local newHum = newChar and newChar:FindFirstChildOfClass("Humanoid")
+                        if newHum then c.CameraSubject = newHum end
+                    end)
+                end)
+            end
+
+            HumanoidRootPart.CFrame = _voidResetCFrame
+
+            local heartbeatConn
+            heartbeatConn = RunService.Heartbeat:Connect(function()
+                if not Character.Parent or not Humanoid or Humanoid.Health <= 0 then
+                    if heartbeatConn then heartbeatConn:Disconnect() end
+                    return
+                end
+                pcall(function() HumanoidRootPart.CFrame = _voidResetCFrame end)
+            end)
+            task.delay(1.5, function()
+                if heartbeatConn then pcall(function() heartbeatConn:Disconnect() end) end
+            end)
+        end)
+        task.delay(1.5, function() instaResetCooldown = false end)
+    end)
+end
+_G.InstantReset = instantReset
+
+-- Route the native Esc -> Reset button through the same reset.
+do
+    local resetBindable = Instance.new("BindableEvent")
+    resetBindable.Event:Connect(function() pcall(instantReset) end)
+    task.spawn(function()
+        for _ = 1, 12 do
+            local ok = pcall(function()
+                game:GetService("StarterGui"):SetCore("ResetButtonCallback", resetBindable)
+            end)
+            if ok then break end
+            task.wait(1)
+        end
+    end)
+end
+
+-- Kept for callers that reset on a balloon hit: rate-limited to one per 20s.
+local lastBalloonResetTime = 0
+function executeReset(isBalloon)
+    if isBalloon then
+        if tick() - lastBalloonResetTime < 20 then return end
+        lastBalloonResetTime = tick()
+    end
+    instantReset()
+end
+_G.executeReset = executeReset
+
 
 
 -- ============================================================
@@ -5161,6 +5254,7 @@ pcall(function()
     makeKbRow("Invis Steal",   "InvisStealKey",   "NONE")
     makeKbRow("Walk Speed",    "WalkSpeedKey",    "NONE")
     makeKbRow("Instant Clone", "InstantCloneKey", "V")
+    makeKbRow("Reset",         "ResetKey",        "X")
 end)
 
 -- ── Crear paneles de Steal, TP Settings y Priority List ──────────────
@@ -6084,6 +6178,481 @@ local function getNextAvailableCommand()
     return nil
 end
 _G.getNextAvailableCommand = getNextAvailableCommand
+
+-- ============================================================
+-- ADMIN PANEL SUPPORT (blacklist + plot/steal detection)
+-- ============================================================
+_G.apBlacklist = Config.apBlacklist or {}
+Config.apBlacklist = _G.apBlacklist
+
+-- Blacklisted players are skipped by every admin command (panel rows, Click to
+-- AP and Proximity AP all go through runAdminCommand). FMLY good boys, when the
+-- list is present, are protected the same way.
+function isPlayerBlacklisted(plr)
+    if not plr then return false end
+    if _G.SXEGoodBoys and _G.SXEGoodBoys[tostring(plr.Name):lower()] then return true end
+    local uid = plr.UserId
+    return _G.apBlacklist[uid] == true or _G.apBlacklist[tostring(uid)] == true
+end
+
+-- Cached Synchronizer module: re-requiring it inside the per-player row loops is
+-- the single biggest source of admin-panel lag.
+do
+    local cached
+    function _G.__getSync()
+        if cached then return cached end
+        local ok, mod = pcall(function()
+            local pkgs = ReplicatedStorage:FindFirstChild("Packages")
+            return pkgs and require(pkgs:WaitForChild("Synchronizer", 5))
+        end)
+        if ok then cached = mod end
+        return cached
+    end
+end
+
+local function apGetPlotOwner(plot)
+    if not plot then return nil end
+    if _G.__getSync() then
+        local ch = _G.SXE_GetPlotChannel and _G.SXE_GetPlotChannel(plot.Name)
+        if ch then
+            local owner = _G.sProp and _G.sProp(ch, "Owner")
+            if owner then
+                if typeof(owner) == "Instance" and owner:IsA("Player") then
+                    return owner
+                elseif type(owner) == "table" and owner.Name then
+                    return Players:FindFirstChild(owner.Name)
+                elseif type(owner) == "number" then
+                    return Players:GetPlayerByUserId(owner)
+                end
+            end
+        end
+    end
+    local sign = plot:FindFirstChild("PlotSign")
+    local textLabel = sign
+        and sign:FindFirstChild("SurfaceGui")
+        and sign.SurfaceGui:FindFirstChild("Frame")
+        and sign.SurfaceGui.Frame:FindFirstChild("TextLabel")
+    if textLabel then
+        local nickname = textLabel.Text:match("^(.-)'") or textLabel.Text
+        if nickname then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p.DisplayName == nickname or p.Name == nickname then return p end
+            end
+        end
+    end
+    return nil
+end
+
+local function apGetPlotAtPosition(pos)
+    local plots = Workspace:FindFirstChild("Plots")
+    if not plots then return nil end
+    local closestPlot, minDistance = nil, math.huge
+    for _, plot in ipairs(plots:GetChildren()) do
+        local plotPos
+        if plot:IsA("Model") then
+            plotPos = plot.PrimaryPart and plot.PrimaryPart.Position or plot:GetPivot().Position
+        else
+            plotPos = plot.Position
+        end
+        if plotPos then
+            local distH = math.sqrt((pos.X - plotPos.X)^2 + (pos.Z - plotPos.Z)^2)
+            if distH < minDistance then minDistance, closestPlot = distH, plot end
+        end
+    end
+    if closestPlot and minDistance < 72 then return closestPlot end
+    return nil
+end
+
+-- userId of the owner of the base the LOCAL player is standing in, memoized
+-- ~0.4s so every row shares one lookup and only that owner's row is tagged.
+do
+    local cachedId, lastT = nil, 0
+    function _G.__getCurrentBaseOwnerId()
+        local now = os.clock()
+        if (now - lastT) < 0.4 then return cachedId end
+        lastT = now
+        cachedId = nil
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local plot = hrp and apGetPlotAtPosition(hrp.Position)
+        local owner = plot and apGetPlotOwner(plot)
+        if owner then cachedId = owner.UserId end
+        return cachedId
+    end
+end
+
+-- Returns the plot owner being stolen from and the brainrot's display name, or
+-- nil when the player isn't stealing.
+local function apGetStealingInfo(plr)
+    if not plr or not plr.Character then return nil, nil end
+    local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil, nil end
+
+    local isPlayingAnim = false
+    local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+    local animator = hum and hum:FindFirstChildOfClass("Animator")
+    if animator then
+        pcall(function()
+            for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+                local id = track.Animation and track.Animation.AnimationId
+                if id and (id:find("18537363391") or id:find("steal") or id:find("grab")) then
+                    isPlayingAnim = true
+                    break
+                end
+            end
+        end)
+    end
+
+    local plots = Workspace:FindFirstChild("Plots")
+    if plots then
+        for _, plot in ipairs(plots:GetChildren()) do
+            local owner = apGetPlotOwner(plot)
+            if owner ~= plr then
+                local podiums = plot:FindFirstChild("AnimalPodiums")
+                if podiums then
+                    for _, pod in ipairs(podiums:GetChildren()) do
+                        local base = pod:FindFirstChild("Base")
+                        local spawn = base and base:FindFirstChild("Spawn")
+                        if spawn then
+                            local dist = (hrp.Position - spawn.Position).Magnitude
+                            if (isPlayingAnim and dist < 12) or (dist < 4.5) then
+                                local animalName = "Brainrot"
+                                pcall(function()
+                                    local ch = _G.SXE_GetPlotChannel and _G.SXE_GetPlotChannel(plot.Name)
+                                    local al = ch and _G.sProp and _G.sProp(ch, "AnimalList")
+                                    local ad = al and (al[pod.Name] or al[tonumber(pod.Name)])
+                                    if type(ad) == "table" then
+                                        local Datas = ReplicatedStorage:FindFirstChild("Datas")
+                                        local okA, AnimalsData = pcall(function() return require(Datas:FindFirstChild("Animals")) end)
+                                        if okA and AnimalsData and AnimalsData[ad.Index] then
+                                            animalName = AnimalsData[ad.Index].DisplayName or ad.Index
+                                        else
+                                            animalName = ad.Index
+                                        end
+                                    end
+                                end)
+                                return owner, animalName
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if plr:GetAttribute("Stealing") then
+        return nil, plr:GetAttribute("StealingIndex") or "Brainrot"
+    end
+    return nil, nil
+end
+
+AP_DANGER_TOOLS = {["Boogie Bomb"]=true,["Medusa's Head"]=true,["Body Swap Potion"]=true,["Laser Cape"]=true,["Rainbowrath Sword"]=true,["Gummy Bear"]=true}
+local function apGetHeldTool(p)
+    local c = p.Character
+    if not c then return nil end
+    for _, o in ipairs(c:GetChildren()) do
+        if o:IsA("Tool") then return o.Name end
+    end
+    return nil
+end
+
+-- ============================================================
+-- ADMIN PANEL UI
+-- ============================================================
+-- One draggable row per player: the enabled admin commands as buttons, a
+-- blacklist toggle, and a live "Stealing X from Y" / "Base Owner" status line.
+-- Clicking the row body (not a button) fires every off-cooldown command at once.
+do
+    local apGui, apOuter, apList
+    local apRows, apStealLabels = {}, {}
+    local apRowCount = 0
+    local AP_BUTTONS = {}
+
+    local function buildAPButtons()
+        local btns = {}
+        local order = Config.AdminPanelOrder or Config.APCommandOrder or AP_ALL_COMMANDS
+        for _, cmd in ipairs(order) do
+            if Config.AdminPanelButtons and Config.AdminPanelButtons[cmd] then
+                table.insert(btns, {AP_COMMAND_EMOJIS[cmd] or "⚡", cmd})
+            end
+        end
+        if #btns == 0 then btns = {{"🤸","ragdoll"},{"🔒","jail"},{"🚀","rocket"},{"🎈","balloon"}} end
+        return btns
+    end
+
+    local function createAPRow(plr)
+        if not plr or plr == LocalPlayer then return end
+        if apRows[plr.UserId] and apRows[plr.UserId].Parent then return end
+        apRowCount = apRowCount + 1
+        local isAlt = (apRowCount % 2 == 0)
+        local actW = (#AP_BUTTONS + 1) * 32
+        local rowW = math.max(460, actW + 180)
+
+        local row = Instance.new("Frame")
+        row.Name = "Row_" .. plr.UserId
+        row.BackgroundColor3 = isAlt and Theme.Row or Theme.Panel
+        row.BackgroundTransparency = 0.40
+        row.BorderSizePixel = 0
+        row.Size = UDim2.new(0, rowW, 0, 54)
+        row.ZIndex = 5
+        row.ClipsDescendants = true
+        row.Parent = apList
+        corner(row, 3)
+        apRows[plr.UserId] = row
+        row.MouseEnter:Connect(function()
+            row.BackgroundColor3 = isPlayerBlacklisted(plr) and Theme.BlacklistHover or Theme.RowHover
+        end)
+        row.MouseLeave:Connect(function()
+            row.BackgroundColor3 = isAlt and Theme.Row or Theme.Panel
+        end)
+
+        local txtW = -(actW + 60)
+        local nameLabel = Instance.new("TextLabel")
+        nameLabel.Size = UDim2.new(1, txtW, 0, 20); nameLabel.Position = UDim2.fromOffset(8, 6)
+        nameLabel.BackgroundTransparency = 1; nameLabel.RichText = true; nameLabel.Text = plr.DisplayName
+        nameLabel.Font = Enum.Font.GothamBold; nameLabel.TextSize = 14; nameLabel.TextColor3 = Theme.Text
+        nameLabel.TextXAlignment = Enum.TextXAlignment.Left; nameLabel.ZIndex = 10; nameLabel.Parent = row
+        if _G.SXEIsBadBoy and _G.SXEIsBadBoy(plr) then
+            nameLabel.Text = plr.DisplayName .. '  <font color="#ff5555">[BAD BOY]</font>'
+        elseif _G.SXEIsGoodBoy and _G.SXEIsGoodBoy(plr) then
+            nameLabel.Text = plr.DisplayName .. '  <font color="#5aff8c">[PROTECTED]</font>'
+        end
+
+        local userL = Instance.new("TextLabel")
+        userL.BackgroundTransparency = 1; userL.Position = UDim2.fromOffset(8, 23)
+        userL.Size = UDim2.new(1, txtW, 0, 16); userL.TextXAlignment = Enum.TextXAlignment.Left
+        userL.Text = "@" .. plr.Name; userL.Font = Enum.Font.GothamMedium; userL.TextSize = 10
+        userL.TextColor3 = Theme.Dim; userL.ZIndex = 10; userL.Parent = row
+
+        local statusL = Instance.new("TextLabel")
+        statusL.BackgroundTransparency = 1; statusL.Position = UDim2.fromOffset(8, 37)
+        statusL.Size = UDim2.new(1, txtW, 0, 14); statusL.TextXAlignment = Enum.TextXAlignment.Left
+        statusL.Text = ""; statusL.Font = Enum.Font.GothamBold; statusL.TextSize = 11
+        statusL.TextColor3 = Theme.AccentLight; statusL.ZIndex = 10; statusL.Parent = row
+        apStealLabels[plr.UserId] = statusL
+
+        local actions = Instance.new("Frame")
+        actions.BackgroundTransparency = 1; actions.AnchorPoint = Vector2.new(1, 0.5)
+        actions.Position = UDim2.new(1, -8, 0.5, 0); actions.Size = UDim2.fromOffset(actW + 10, 38)
+        actions.ZIndex = 12; actions.Parent = row
+        local al = Instance.new("UIListLayout", actions)
+        al.FillDirection = Enum.FillDirection.Horizontal; al.SortOrder = Enum.SortOrder.LayoutOrder
+        al.Padding = UDim.new(0, 2)
+
+        for i, b in ipairs(AP_BUTTONS) do
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.fromOffset(30, 30); btn.AutoButtonColor = false
+            btn.Text = b[1]; btn.TextSize = 12; btn.LayoutOrder = i
+            btn.BackgroundColor3 = Theme.SoftButton; btn.Font = Enum.Font.GothamBold; btn.ZIndex = 13
+            btn.Parent = actions
+            corner(btn, 6)
+            btn.MouseEnter:Connect(function() btn.BackgroundColor3 = Theme.SoftButtonHover end)
+            btn.MouseLeave:Connect(function() btn.BackgroundColor3 = Theme.SoftButton end)
+            btn.MouseButton1Click:Connect(function()
+                if isPlayerBlacklisted(plr) then
+                    ShowNotification("BLOCKED", plr.DisplayName .. " is blacklisted")
+                    return
+                end
+                if apIsOnCooldown(b[2]) then return end
+                task.spawn(function() pcall(runAdminCommand, plr, b[2]) end)
+            end)
+        end
+
+        local blacklistBtn = Instance.new("TextButton")
+        blacklistBtn.Name = "BlacklistBtn"
+        blacklistBtn.Size = UDim2.fromOffset(30, 30); blacklistBtn.AutoButtonColor = false
+        blacklistBtn.Text = "✖"; blacklistBtn.TextSize = 12; blacklistBtn.LayoutOrder = #AP_BUTTONS + 1
+        blacklistBtn.Font = Enum.Font.GothamBold; blacklistBtn.ZIndex = 13; blacklistBtn.Parent = actions
+        corner(blacklistBtn, 6)
+
+        local function updateBlacklistVisuals()
+            local isBlacklisted = isPlayerBlacklisted(plr)
+            if isBlacklisted then
+                blacklistBtn.BackgroundColor3 = Color3.fromRGB(255, 60, 60)
+                blacklistBtn.TextColor3 = Color3.new(1, 1, 1)
+                row.BackgroundTransparency = 0.85
+                nameLabel.TextTransparency = 0.6
+                userL.TextTransparency = 0.6
+                statusL.TextTransparency = 0.6
+                for _, child in ipairs(actions:GetChildren()) do
+                    if child:IsA("TextButton") and child ~= blacklistBtn then
+                        child.BackgroundTransparency = 0.8
+                        child.TextTransparency = 0.8
+                    end
+                end
+            else
+                blacklistBtn.BackgroundColor3 = Theme.BlacklistLeave
+                blacklistBtn.TextColor3 = Color3.fromRGB(255, 60, 60)
+                row.BackgroundTransparency = 0.40
+                nameLabel.TextTransparency = 0
+                userL.TextTransparency = 0
+                statusL.TextTransparency = 0
+                for _, child in ipairs(actions:GetChildren()) do
+                    if child:IsA("TextButton") then
+                        child.BackgroundTransparency = 0
+                        child.TextTransparency = 0
+                    end
+                end
+            end
+        end
+
+        blacklistBtn.MouseEnter:Connect(function()
+            if not isPlayerBlacklisted(plr) then blacklistBtn.BackgroundColor3 = Theme.BlacklistHover end
+        end)
+        blacklistBtn.MouseLeave:Connect(function()
+            if not isPlayerBlacklisted(plr) then blacklistBtn.BackgroundColor3 = Theme.BlacklistLeave end
+        end)
+        blacklistBtn.MouseButton1Click:Connect(function()
+            local wasBlacklisted = isPlayerBlacklisted(plr)
+            _G.apBlacklist[tostring(plr.UserId)] = not wasBlacklisted
+            Config.apBlacklist = _G.apBlacklist
+            SaveConfig()
+            updateBlacklistVisuals()
+            ShowNotification("BLACKLIST", plr.DisplayName .. (wasBlacklisted and " whitelisted" or " blacklisted"))
+        end)
+        updateBlacklistVisuals()
+
+        -- Row body click = fire every off-cooldown command on this player
+        row.InputBegan:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+            local mousePos = UIS:GetMouseLocation()
+            local ax, ay = actions.AbsolutePosition.X, actions.AbsolutePosition.Y
+            local aw, ah = actions.AbsoluteSize.X, actions.AbsoluteSize.Y
+            if mousePos.X >= ax and mousePos.X <= ax + aw and mousePos.Y >= ay and mousePos.Y <= ay + ah then
+                return
+            end
+            if isPlayerBlacklisted(plr) then
+                ShowNotification("BLOCKED", plr.DisplayName .. " is blacklisted")
+                return
+            end
+            task.spawn(function()
+                local activeCmds = {}
+                for _, cmd in ipairs(AP_ALL_COMMANDS) do
+                    if not apIsOnCooldown(cmd) then table.insert(activeCmds, cmd) end
+                end
+                if #activeCmds == 0 then
+                    ShowNotification("ADMIN PANEL", "All commands on cooldown")
+                    return
+                end
+                for i, cmd in ipairs(activeCmds) do
+                    task.spawn(function()
+                        task.wait((i - 1) * 0.01)
+                        runAdminCommand(plr, cmd)
+                    end)
+                end
+                ShowNotification("ADMIN PANEL", "Fired " .. #activeCmds .. " cmds on " .. plr.DisplayName)
+            end)
+        end)
+
+        -- Status line: shares the cached Synchronizer + memoized base owner, and
+        -- goes idle while the panel is hidden.
+        task.spawn(function()
+            while row.Parent do
+                task.wait(0.5)
+                if not plr or not plr.Parent then break end
+                local st = apStealLabels[plr.UserId]
+                if not st then break end
+                if apGui and apGui.Enabled then
+                    local stealOwner, stealPet = apGetStealingInfo(plr)
+                    local curBaseOwnerId = _G.__getCurrentBaseOwnerId()
+                    if stealPet then
+                        local fromTxt = stealOwner and (" from " .. (stealOwner.DisplayName or stealOwner.Name)) or ""
+                        st.Text = "● Stealing " .. tostring(stealPet) .. fromTxt
+                        st.TextColor3 = Color3.fromRGB(255, 90, 90)
+                    elseif curBaseOwnerId and curBaseOwnerId == plr.UserId then
+                        st.Text = "● Base Owner"
+                        st.TextColor3 = Color3.fromRGB(90, 230, 120)
+                    else
+                        st.Text = ""
+                    end
+                    local ht = apGetHeldTool(plr)
+                    nameLabel.TextColor3 = (ht and AP_DANGER_TOOLS[ht]) and Color3.fromRGB(255, 60, 60) or Theme.Text
+                end
+            end
+        end)
+    end
+
+    _G.refreshAdminPanelRows = function()
+        if not apList then return end
+        for _, row in pairs(apRows) do
+            if row then row:Destroy() end
+        end
+        table.clear(apRows)
+        table.clear(apStealLabels)
+        apRowCount = 0
+        AP_BUTTONS = buildAPButtons()
+        for _, plr in ipairs(Players:GetPlayers()) do createAPRow(plr) end
+    end
+
+    local function buildAdminPanel()
+        if apGui and apGui.Parent then return end
+        pcall(function()
+            local e = PlayerGui:FindFirstChild("XiAdminPanel")
+            if e then e:Destroy() end
+        end)
+        apGui = Instance.new("ScreenGui")
+        apGui.Name = "XiAdminPanel"; apGui.ResetOnSpawn = false; apGui.IgnoreGuiInset = true
+        apGui.DisplayOrder = 9999998; apGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        apGui.AutoLocalize = false
+        apGui.Parent = PlayerGui
+        apGui.Enabled = Config.AdminPanelEnabled == true
+
+        apOuter = Instance.new("Frame")
+        apOuter.Name = "Frame"; apOuter.BackgroundTransparency = 1; apOuter.BorderSizePixel = 0
+        apOuter.Size = UDim2.fromOffset(480, 0); apOuter.AutomaticSize = Enum.AutomaticSize.Y
+        apOuter.Position = UDim2.new(0.18, 0, 0.57, 0); apOuter.ZIndex = 10
+        apOuter.ClipsDescendants = true; apOuter.Parent = apGui
+
+        local apBG = Instance.new("Frame")
+        apBG.BackgroundColor3 = Theme.Background; apBG.BackgroundTransparency = 0.50
+        apBG.BorderSizePixel = 0; apBG.Position = UDim2.fromOffset(-3, -2)
+        apBG.Size = UDim2.new(1, 6, 1, 4); apBG.ZIndex = 0; apBG.Parent = apOuter
+        corner(apBG, 8)
+
+        local apTop = Instance.new("Frame")
+        apTop.BackgroundTransparency = 1; apTop.BorderSizePixel = 0
+        apTop.Size = UDim2.new(1, 0, 0, 16); apTop.Active = true; apTop.Parent = apOuter
+        corner(apTop, 3)
+        makeDraggable(apOuter, apTop, "AdminPanel")
+        applySavedPosition("AdminPanel", apOuter)
+
+        apList = Instance.new("Frame")
+        apList.BackgroundTransparency = 1; apList.BorderSizePixel = 0
+        apList.Position = UDim2.new(0, 0, 0, 20); apList.Size = UDim2.new(1, 0, 0, 0)
+        apList.AutomaticSize = Enum.AutomaticSize.Y; apList.Parent = apOuter
+        corner(apList, 3)
+        local apPad = Instance.new("UIPadding", apList)
+        apPad.PaddingTop = UDim.new(0, 2); apPad.PaddingBottom = UDim.new(0, 2)
+        apPad.PaddingLeft = UDim.new(0, 4); apPad.PaddingRight = UDim.new(0, 4)
+        local apLayout = Instance.new("UIListLayout", apList)
+        apLayout.SortOrder = Enum.SortOrder.LayoutOrder; apLayout.Padding = UDim.new(0, 2)
+
+        AP_BUTTONS = buildAPButtons()
+        for _, plr in ipairs(Players:GetPlayers()) do createAPRow(plr) end
+        Players.PlayerAdded:Connect(function(plr) task.defer(function() createAPRow(plr) end) end)
+        Players.PlayerRemoving:Connect(function(plr)
+            local row = apRows[plr.UserId]
+            if row then row:Destroy(); apRows[plr.UserId] = nil end
+            apStealLabels[plr.UserId] = nil
+        end)
+    end
+
+    -- Built on first enable so a hub run with the panel off pays nothing for it.
+    _G.SXE_SetAdminPanel = function(on)
+        Config.AdminPanelEnabled = on and true or false
+        SaveConfig()
+        if Config.AdminPanelEnabled then
+            buildAdminPanel()
+            _G.refreshAdminPanelRows()
+        end
+        if apGui then apGui.Enabled = Config.AdminPanelEnabled end
+        return Config.AdminPanelEnabled
+    end
+    if Config.AdminPanelEnabled then
+        task.delay(1.0, function() pcall(_G.SXE_SetAdminPanel, true) end)
+    end
+end
+
 local carpetSpeedEnabled, carpetConn = false, nil
 local function setCarpetSpeed(enabled)
     carpetSpeedEnabled = enabled
@@ -7188,12 +7757,13 @@ local function initHub()
         ShowNotification("PATH DEBUG", Config.PathDebugLines and "ON" or "OFF")
         return Config.PathDebugLines
     end)
-    -- Admin Panel removed from the hub. Anything it left behind from a previous
-    -- run of an older build is cleaned up here so it does not linger on screen.
-    Config.AdminPanelEnabled = false
+    makeToggleRow("Admin Panel", Config.AdminPanelEnabled == true, 5, function()
+        local on = not (Config.AdminPanelEnabled == true)
+        if _G.SXE_SetAdminPanel then on = _G.SXE_SetAdminPanel(on) end
+        ShowNotification("ADMIN PANEL", on and "ON" or "OFF")
+        return on
+    end)
     pcall(function()
-        local _apg = PlayerGui:FindFirstChild("XiAdminPanel")
-        if _apg then _apg:Destroy() end
         local _apg2 = PlayerGui:FindFirstChild("AdminPanelMini")
         if _apg2 then _apg2:Destroy() end
     end)
@@ -7267,6 +7837,8 @@ getgenv().__SXE_InputConn1 = UIS.InputBegan:Connect(function(input, processed)
     if input.KeyCode == menuKey or input.KeyCode == Enum.KeyCode.RightControl then toggleHub(); return end
     if processed then return end
     if Config.InstantCloneKey and Config.InstantCloneKey ~= "NONE" and input.KeyCode == Enum.KeyCode[Config.InstantCloneKey] then task.spawn(function() pcall(instantClone) end)
+    elseif Config.ResetKey and Config.ResetKey ~= "NONE" and input.KeyCode == Enum.KeyCode[Config.ResetKey] then
+        task.spawn(function() pcall(instantReset) end)
     elseif Config.WalkSpeedKey and Config.WalkSpeedKey~="NONE"
         and input.KeyCode == (Enum.KeyCode[Config.WalkSpeedKey]) then
         -- Use invis steal walkspeed if available, else fallback to standalone
