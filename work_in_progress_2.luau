@@ -3149,6 +3149,28 @@ do
         return _clearWideRay(a2 + perp, b2 + perp) and _clearWideRay(a2 - perp, b2 - perp)
             and _clearWideRay(a2 + up, b2 + up) and _clearWideRay(a2 - up, b2 - up)
     end
+    -- Highest blocking surface inside the straight corridor between two points.
+    -- Used to crest *over* whatever is in the way (bases, walls) instead of
+    -- detouring around it: one downward probe per sample returns the first
+    -- blocking hit, i.e. the roof of the tallest thing under the corridor.
+    local _OVERFLY_CLEARANCE = 14
+    local function _corridorTopY(a, b)
+        local flat = Vector3.new(b.X - a.X, 0, b.Z - a.Z)
+        local dist = flat.Magnitude
+        if dist < 1 then return nil end
+        local samples = math.clamp(math.floor(dist / 12), 2, 24)
+        local sky = math.max(a.Y, b.Y) + 400
+        local floorY = math.min(a.Y, b.Y) - 10
+        local top = nil
+        for i = 0, samples do
+            local t = i / samples
+            local x = a.X + (b.X - a.X) * t
+            local z = a.Z + (b.Z - a.Z) * t
+            local res = _block(Vector3.new(x, sky, z), Vector3.new(x, floorY, z))
+            if res and (not top or res.Position.Y > top) then top = res.Position.Y end
+        end
+        return top
+    end
     local function _pullWide(pts)
         if #pts <= 2 then return pts end
         local out = { pts[1] }; local i = 1
@@ -3419,8 +3441,11 @@ do
     local function _vxTryRoute(fromPos, toPos, sz, inflate, height, pad)
         _vxSz, _vxInflate, _vxHeight = sz, inflate, height
         table.clear(_vxSolid)
+        -- Extra headroom above the box: without it the grid ceiling counts as
+        -- solid and A* can only ever route around a tall base, never over it.
+        local padUp = _vxMax(pad, 96)
         local mn = Vector3.new(_vxMin(fromPos.X, toPos.X), _vxMin(fromPos.Y, toPos.Y), _vxMin(fromPos.Z, toPos.Z)) - Vector3.new(pad, pad, pad)
-        local mx2 = Vector3.new(_vxMax(fromPos.X, toPos.X), _vxMax(fromPos.Y, toPos.Y), _vxMax(fromPos.Z, toPos.Z)) + Vector3.new(pad, pad, pad)
+        local mx2 = Vector3.new(_vxMax(fromPos.X, toPos.X), _vxMax(fromPos.Y, toPos.Y), _vxMax(fromPos.Z, toPos.Z)) + Vector3.new(pad, padUp, pad)
         _vxOrigin = mn
         local size = mx2 - mn
         _vxDimX = _vxFloor(size.X / sz) + 1
@@ -3493,6 +3518,19 @@ do
         local inflate = tonumber(_G.VanishPathRadius) or 2.5
         local height  = tonumber(_G.VanishPathHeight) or 5
         local pad     = tonumber(_G.VanishPathPad)    or 40
+
+        -- Attempt 0: crest straight over the obstacle. A* only knows distance, so
+        -- on an empty base it happily walks the long way around; going over the
+        -- roof is what we actually want, so try it before searching.
+        local topY = _corridorTopY(fromPos, toPos)
+        if topY then
+            local cruiseY = _vxMax(_vxMax(fromPos.Y, toPos.Y), topY + _OVERFLY_CLEARANCE)
+            local up = Vector3.new(fromPos.X, cruiseY, fromPos.Z)
+            local over = Vector3.new(toPos.X, cruiseY, toPos.Z)
+            if _clearWide(fromPos, up) and _clearWide(up, over) and _clearWide(over, toPos) then
+                return { up, over, toPos }
+            end
+        end
 
         -- Attempt 1: user-configured resolution
         local route = _vxTryRoute(fromPos, toPos, sz, inflate, height, pad)
@@ -3576,15 +3614,25 @@ do
         local entry = facingDir and (toPos - facingDir * 14) or toPos
 
         -- crest adaptativo: prueba varias alturas (la mas baja que sirva primero,
-        -- asi el movimiento queda mas natural en vez de siempre saltar muy alto)
+        -- asi el movimiento queda mas natural en vez de siempre saltar muy alto).
+        -- La ultima altura sale de la altura real del obstaculo (techo de la base),
+        -- para pasar POR ENCIMA en vez de rodearla.
         local baseY = math.max(fromPos.Y, toPos.Y, 26)
-        for _, lift in ipairs({ 12, 20, 32, 48 }) do
+        local lifts = { 12, 20, 32, 48 }
+        local topY = _corridorTopY(fromPos, toPos)
+        if topY then
+            local needed = topY + _OVERFLY_CLEARANCE - baseY
+            if needed > lifts[#lifts] then lifts[#lifts + 1] = needed end
+        end
+        for _, lift in ipairs(lifts) do
             local cruiseY = baseY + lift
-            local crest = { fromPos, Vector3.new(fromPos.X, cruiseY, fromPos.Z),
-                            Vector3.new(toPos.X, cruiseY, toPos.Z), toPos }
-            if _routeClear(crest) then
-                -- crest libre = ligne droite en diagonal (carpet), 1 waypoint pas 3
-                return { toPos }
+            local up = Vector3.new(fromPos.X, cruiseY, fromPos.Z)
+            local over = Vector3.new(toPos.X, cruiseY, toPos.Z)
+            if _routeClear({ fromPos, up, over, toPos }) then
+                -- pasar por encima: subir, cruzar, bajar. El seguidor ya recorta
+                -- waypoints cuando tiene linea libre, asi que en obstaculos bajos
+                -- esto sigue quedando como una diagonal.
+                return { up, over, toPos }
             end
         end
 
