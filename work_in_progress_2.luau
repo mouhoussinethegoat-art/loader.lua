@@ -275,9 +275,34 @@ task.spawn(function()
 end)
 
 local function SaveConfig()
-    if writefile then
-        pcall(function() writefile(FileName, HttpService:JSONEncode(Config)) end)
+    if not writefile then return end
+    -- A failed encode used to be swallowed here, which looked exactly like "the UI
+    -- doesn't remember anything": every later save was lost too.
+    local ok, err = pcall(function() writefile(FileName, HttpService:JSONEncode(Config)) end)
+    if not ok then warn("[XiHub] config save failed: " .. tostring(err)) end
+end
+-- Panels save their position under their own title, and the title is not always
+-- what the restore side asks for: "STEAL TARGET" vs "Steal Target", or a header
+-- with a second line. Normalizing both sides is what makes a dragged panel come
+-- back where you left it.
+function posKey(name)
+    local s = tostring(name or ""):match("^[^\n]*") or ""
+    s = s:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
+    return s:upper()
+end
+-- AbsolutePosition is screen space, but Position offsets inside a ScreenGui that
+-- doesn't ignore the topbar inset are measured below that inset. Saving one and
+-- restoring it as the other is what made panels creep down the screen a bit more
+-- on every join.
+function frameOffsetPos(frame)
+    local abs = frame.AbsolutePosition
+    local x, y = abs.X, abs.Y
+    local sg = frame:FindFirstAncestorWhichIsA("ScreenGui")
+    if sg and not sg.IgnoreGuiInset then
+        local ok, inset = pcall(function() return GuiService:GetGuiInset() end)
+        if ok and inset then x = x - inset.X; y = y - inset.Y end
     end
+    return math.floor(x), math.floor(y)
 end
 local player = LocalPlayer
 local UIS = UserInputService
@@ -322,10 +347,10 @@ function MakeDraggable(handle, target, saveKey)
                 if input.UserInputState == Enum.UserInputState.End then
                     dragging = false
                     if saveKey then
+                        saveKey = posKey(saveKey)
                         if not Config.SXEPositions then Config.SXEPositions = {} end
                         -- freeze to offset pos to avoid AbsolutePosition/GuiInset drift
-                        local abs = target.AbsolutePosition
-                        local xo, yo = math.floor(abs.X), math.floor(abs.Y)
+                        local xo, yo = frameOffsetPos(target)
                         local cam = Workspace.CurrentCamera
                         local vs = (cam and cam.ViewportSize) or Vector2.new(1920, 1080)
                         xo = math.clamp(xo, 0, math.max(0, vs.X - 50))
@@ -344,7 +369,7 @@ function MakeDraggable(handle, target, saveKey)
         if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then dragInput = input end
     end)
     UIS.InputChanged:Connect(function(input)
-        if input == dragInput and dragging then
+        if input == dragInput and dragging and not Config.UILocked then
             local d = input.Position - dragStart
             target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
         end
@@ -360,13 +385,13 @@ end
 function serializePos(pos) return {xs=pos.X.Scale,xo=pos.X.Offset,ys=pos.Y.Scale,yo=pos.Y.Offset} end
 function rememberPosition(name, frame)
     if not name or not frame then return end
+    name = posKey(name)
     if not Config.SXEPositions then Config.SXEPositions = {} end
     -- Prefer Position offsets (stable). AbsolutePosition can drift with GuiInset.
     local xo = frame.Position.X.Offset
     local yo = frame.Position.Y.Offset
     if frame.Position.X.Scale ~= 0 or frame.Position.Y.Scale ~= 0 then
-        local abs = frame.AbsolutePosition
-        xo, yo = abs.X, abs.Y
+        xo, yo = frameOffsetPos(frame)
         frame.Position = UDim2.fromOffset(xo, yo)
     end
     local cam = Workspace.CurrentCamera
@@ -379,14 +404,20 @@ function rememberPosition(name, frame)
 end
 function applySavedPosition(name, frame)
     if not name or not frame then return end
-    -- Buscar en SXEPositions primero, luego en el sistema viejo Config.Positions
-    local d = Config.SXEPositions and Config.SXEPositions[name]
-    if d then
-        frame.Position = UDim2.fromOffset(d.xo or 0, d.yo or 0)
+    local key = posKey(name)
+    -- Buscar en SXEPositions primero (clave normalizada, luego la clave cruda de
+    -- configs guardadas antes), y por ultimo el sistema viejo Config.Positions
+    local d = Config.SXEPositions and (Config.SXEPositions[key] or Config.SXEPositions[name])
+    if d and (d.xo or d.yo) then
+        local cam = Workspace.CurrentCamera
+        local vs = (cam and cam.ViewportSize) or Vector2.new(1920, 1080)
+        local xo = math.clamp(math.floor(tonumber(d.xo) or 0), 0, math.max(0, vs.X - 60))
+        local yo = math.clamp(math.floor(tonumber(d.yo) or 0), 40, math.max(40, vs.Y - 60))
+        frame.Position = UDim2.fromOffset(xo, yo)
         return
     end
     -- Fallback: sistema viejo guardaba como porcentaje de pantalla
-    local p = Config.Positions and Config.Positions[name]
+    local p = Config.Positions and (Config.Positions[key] or Config.Positions[name])
     if p then
         local ps = game:GetService("GuiService"):GetScreenResolution()
         frame.Position = UDim2.fromOffset(
@@ -1501,6 +1532,7 @@ do
             _invSave(InvCfg)
         end
         iHead.InputBegan:Connect(function(inp)
+            if Config.UILocked then return end
             if inp.UserInputType==Enum.UserInputType.MouseButton1 or inp.UserInputType==Enum.UserInputType.Touch then
                 iDragging = true
                 iDragStart = inp.Position
@@ -1531,6 +1563,7 @@ do
             end
         end)
         UIS.InputChanged:Connect(function(inp)
+            if Config.UILocked then iDragging = false; return end
             if iDragging and (inp == iDragInput or inp.UserInputType == Enum.UserInputType.MouseMovement) then
                 local d = inp.Position - iDragStart
                 iMain.Position = UDim2.new(iStartPos.X.Scale, iStartPos.X.Offset + d.X, iStartPos.Y.Scale, iStartPos.Y.Offset + d.Y)
@@ -2102,8 +2135,7 @@ makeDraggable = function(frame, handle, saveName)
         if not dragging then return end
         dragging = false
         task.defer(function()
-            local abs = frame.AbsolutePosition
-            frame.Position = UDim2.fromOffset(math.floor(abs.X), math.floor(abs.Y))
+            frame.Position = UDim2.fromOffset(frameOffsetPos(frame))
             if saveName then rememberPosition(saveName, frame) end
         end)
     end
@@ -2169,7 +2201,7 @@ makeResizable = function(frame, minSize, panelName)
         sizing = false
         if panelName then
             if not Config.sizes then Config.sizes = {} end
-            Config.sizes[panelName] = {x = frame.Size.X.Offset, y = frame.Size.Y.Offset}
+            Config.sizes[posKey(panelName)] = {x = frame.Size.X.Offset, y = frame.Size.Y.Offset}
             SaveConfig()
         end
     end
@@ -2198,7 +2230,7 @@ makeResizable = function(frame, minSize, panelName)
         )
     end)
 end
-function makeHeader(f,t,isMain) local h=Instance.new("TextButton"); h.Size=UDim2.new(1,0,0,42); h.BackgroundTransparency=1; h.Text=""; h.AutoButtonColor=false; h.Parent=f
+function makeHeader(f,t,isMain,saveKey) local h=Instance.new("TextButton"); h.Size=UDim2.new(1,0,0,42); h.BackgroundTransparency=1; h.Text=""; h.AutoButtonColor=false; h.Parent=f
     local parts={}; for s in string.gmatch(t,"([^\n]+)") do table.insert(parts,s) end
     if isMain then local l=Instance.new("TextLabel"); l.Size=UDim2.new(1,-50,0,24); l.Position=UDim2.new(0,13,0,8); l.BackgroundTransparency=1; l.Text=parts[1] or "Hub Test"; l.TextColor3=Theme.Text; l.Font=Enum.Font.GothamBlack; l.TextSize=16; l.TextXAlignment=Enum.TextXAlignment.Left; l.Active=false; l.Parent=h
     else local l=Instance.new("TextLabel"); l.Size=UDim2.new(1,-58,0,16); l.Position=UDim2.new(0,12,0,7); l.BackgroundTransparency=1; l.Text=parts[1] or "Hub Test"; l.TextColor3=Color3.new(1,1,1); l.Font=Enum.Font.GothamBlack; l.TextSize=13; l.TextXAlignment=Enum.TextXAlignment.Center; l.Active=false; l.Parent=h
@@ -2237,13 +2269,18 @@ function makeHeader(f,t,isMain) local h=Instance.new("TextButton"); h.Size=UDim2
             collapseBtn.Text = "▼"
         end
     end)
-    makeDraggable(f,h,t); return h end
-function makeQuickPanel(t,size,pos,saveKey) local f=Instance.new("Frame"); f.Size=size; f.Position=pos; f.BackgroundColor3=Theme.Background; f.BackgroundTransparency=0.04; f.BorderSizePixel=0; f.ClipsDescendants=true; f.Parent=gui; f.Active=true; corner(f,12); addOutline(f); makeHeader(f,t,false); MakeBottomDragHandle(f,saveKey or t)
+    makeDraggable(f,h,saveKey or t); return h end
+function makeQuickPanel(t,size,pos,saveKey) local key=saveKey or t; local f=Instance.new("Frame"); f.Size=size; f.Position=pos; f.BackgroundColor3=Theme.Background; f.BackgroundTransparency=0.04; f.BorderSizePixel=0; f.ClipsDescendants=true; f.Parent=gui; f.Active=true; corner(f,12); addOutline(f); makeHeader(f,t,false,key); MakeBottomDragHandle(f,key)
     local body=Instance.new("ScrollingFrame"); body.Size=UDim2.new(1,-12,1,-50); body.Position=UDim2.new(0,6,0,46); body.BackgroundTransparency=1; body.BorderSizePixel=0; body.ScrollBarThickness=3; body.ScrollBarImageColor3=Theme.Accent; body.CanvasSize=UDim2.new(0,0,0,0); body.Active=true; body.Parent=f
     local lay=Instance.new("UIListLayout"); lay.Padding=UDim.new(0,6); lay.Parent=body
     lay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() body.CanvasSize=UDim2.new(0,0,0,lay.AbsoluteContentSize.Y+10) end); 
-    if Config.sizes and Config.sizes[t] then f.Size = UDim2.new(0, Config.sizes[t].x, 0, Config.sizes[t].y) end
-    if not string.find(t, "Admin Command Panel") then makeResizable(f, UDim2.new(0, 120, 0, 100), t) end; return f,body end
+    local sz = Config.sizes and (Config.sizes[posKey(key)] or Config.sizes[key] or Config.sizes[t])
+    if sz then f.Size = UDim2.new(0, sz.x, 0, sz.y) end
+    -- Drag and resize both save under the panel's key, so the panel has to be
+    -- restored under that same key -- call sites used to pass a prettier name and
+    -- silently miss what was saved.
+    applySavedPosition(key, f)
+    if not string.find(t, "Admin Command Panel") then makeResizable(f, UDim2.new(0, 120, 0, 100), key) end; return f,body end
 -- Compact chrome for the panels that use the tight single-line style.
 -- makeHeader always reserves 42px for a two-line title; these panels have a
 -- one-line title, so that space is dead air above the first row. Shrinks the
@@ -5446,27 +5483,15 @@ pcall(function()
     panels["Steal Panel"] = stealPanelFrame
     panels["StealBody"]   = stealBody
     stealPanelFrame.Visible = Config.Visibilities["Steal Panel"] ~= false
-    -- Fixed stable position every join (no upward drift from saved AbsolutePosition)
+    -- Position: whatever you dragged it to last (makeQuickPanel already restored
+    -- it under the panel key), otherwise the default spot. This used to overwrite
+    -- the saved entry with the default on every join, so a drag never survived.
     do
         local FIXED_X, FIXED_Y = 420, 160
-        local d = Config.SXEPositions and Config.SXEPositions["Steal Panel"]
-        local x, y = FIXED_X, FIXED_Y
-        if type(d) == "table" then
-            x = tonumber(d.xo) or FIXED_X
-            y = tonumber(d.yo) or FIXED_Y
-            -- clamp on screen so it never flies off / drifts up
-            local cam = Workspace.CurrentCamera
-            local vs = (cam and cam.ViewportSize) or Vector2.new(1920, 1080)
-            x = math.clamp(math.floor(x), 0, math.max(0, vs.X - 80))
-            y = math.clamp(math.floor(y), 40, math.max(40, vs.Y - 80))
-            -- if saved Y is suspiciously small (drifted up), reset
-            if y < 50 then y = FIXED_Y end
+        local d = Config.SXEPositions and (Config.SXEPositions[posKey("Steal Panel")] or Config.SXEPositions["Steal Panel"])
+        if not (type(d) == "table" and (d.xo or d.yo)) then
+            stealPanelFrame.Position = UDim2.fromOffset(FIXED_X, FIXED_Y)
         end
-        stealPanelFrame.Position = UDim2.fromOffset(x, y)
-        -- rewrite clean saved pos so it stops drifting next join
-        if not Config.SXEPositions then Config.SXEPositions = {} end
-        Config.SXEPositions["Steal Panel"] = {xs=0, xo=x, ys=0, yo=y}
-        pcall(SaveConfig)
     end
 
     -- ── Row helpers ─────────────────────────────────────────────────
@@ -7558,7 +7583,7 @@ local function initHub()
     local frame = Instance.new("Frame")
     frame.Size = UDim2.new(0, 320, 0, 640)
     do
-        local d = Config.SXEPositions and Config.SXEPositions["Main"]
+        local d = Config.SXEPositions and (Config.SXEPositions[posKey("Main")] or Config.SXEPositions["Main"])
         if d and (d.xo or d.yo) then
             frame.Position = UDim2.fromOffset(d.xo or 0, d.yo or 0)
         else
@@ -8332,12 +8357,14 @@ task.spawn(function()
     local function _stopDrag()
         if not _drag then return end
         _drag = false; _dragInput = nil
-        local abs = main.AbsolutePosition
-        Config.AutoKickGuiX = math.floor(abs.X)
-        Config.AutoKickGuiY = math.floor(abs.Y)
-        if saveConfig then pcall(saveConfig) end
+        local x, y = frameOffsetPos(main)
+        Config.AutoKickGuiX = x
+        Config.AutoKickGuiY = y
+        -- was pcall(saveConfig): no such global, so this panel never saved at all
+        pcall(SaveConfig)
     end
     hdr.InputBegan:Connect(function(i)
+        if Config.UILocked then return end
         if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
             _drag = true
             _dragStart = i.Position
@@ -8368,6 +8395,7 @@ task.spawn(function()
         end
     end)
     UIS2.InputChanged:Connect(function(i)
+        if Config.UILocked then _drag = false; return end
         if _drag and (i == _dragInput or i.UserInputType == Enum.UserInputType.MouseMovement) then
             local d = i.Position - _dragStart
             main.Position = UDim2.new(_startPos.X.Scale, _startPos.X.Offset + d.X, _startPos.Y.Scale, _startPos.Y.Offset + d.Y)
