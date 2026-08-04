@@ -2986,19 +2986,38 @@ do
             for _, wp in ipairs(pts) do total = total + (prev - wp).Magnitude; prev = wp end
             return total
         end
-        local timeout = routeLength(waypoints, hrp.Position) / math.max(_runSpeed, 1) + 2
+        -- Budget the trip generously: server-side slowdowns and lagbacks make the
+        -- real trip longer than distance/speed, and cutting it short is exactly
+        -- what left teleports stranded halfway.
+        local function budget(pts, from)
+            return math.min(routeLength(pts, from) / math.max(_runSpeed, 1) * 1.8 + 3, 30)
+        end
+        local timeout = budget(waypoints, hrp.Position)
         local elapsed, replans = 0, 0
         while not done and elapsed < timeout do
             if needReplan then
                 -- Replanning is A*, so it runs here rather than inside the Heartbeat
                 -- connection, where it would hitch the frame.
-                if replans >= 3 or not _pathReplanHook or not hrp.Parent then finish(); break end
+                if replans >= 6 or not _pathReplanHook or not hrp.Parent then finish(); break end
                 replans = replans + 1
                 vZero(hrp)
-                -- Nudge up first: nearly every stick is a lip or step edge, and the
-                -- planner will happily hand back the same blocked route from the
-                -- exact spot we're wedged in.
-                pcall(function() hrp.CFrame = hrp.CFrame + Vector3.new(0, 3.5, 0) end)
+                -- Nudge before replanning: the planner would otherwise hand back the
+                -- same blocked route from the exact spot we're wedged in. Straight up
+                -- clears lips and step edges; if that keeps failing, climb higher and
+                -- step sideways so a wall corner can't pin us in a loop.
+                do
+                    local lift = 3.5 + 4 * (replans - 1)
+                    local nudge = Vector3.new(0, lift, 0)
+                    if replans >= 3 then
+                        local away = finalGoal - hrp.Position
+                        local side = Vector3.new(-away.Z, 0, away.X)
+                        if side.Magnitude > 0.1 then
+                            local sign = (replans % 2 == 0) and 1 or -1
+                            nudge = nudge + side.Unit * (6 * sign)
+                        end
+                    end
+                    pcall(function() hrp.CFrame = hrp.CFrame + nudge end)
+                end
                 RunService.Heartbeat:Wait()
                 local fresh
                 pcall(function() fresh = _pathReplanHook(hrp.Position, finalGoal) end)
@@ -3034,13 +3053,28 @@ do
                 lastDist, stall = math.huge, 0
                 curDir = nil
                 pcall(vizPath, hrp.Position, waypoints)
-                timeout = elapsed + routeLength(waypoints, hrp.Position) / math.max(_runSpeed, 1) + 2
+                timeout = elapsed + budget(waypoints, hrp.Position)
                 needReplan = false
             end
             task.wait(0.05)
             elapsed = elapsed + 0.05
         end
         finish()
+        -- Close-out: the follower can stop short (timeout, replan budget) while the
+        -- goal is by then in plain sight. Glide the rest instead of handing back a
+        -- half-done move that the caller reports as a failed teleport.
+        if hrp and hrp.Parent and finalGoal then
+            local left = (finalGoal - hrp.Position).Magnitude
+            if left > (rampMode and 6 or ARRIVE) + 2 then
+                local okLine = false
+                if _pathClearHook then
+                    pcall(function() okLine = _pathClearHook(hrp.Position, finalGoal) and true or false end)
+                end
+                if okLine then
+                    pcall(velGlideTo, hrp, finalGoal, _runSpeed, nil, rampMode and 5 or ARRIVE)
+                end
+            end
+        end
         vZero(hrp)
     end
     local _DIRS = { Vector3.new(1,0,0), Vector3.new(-1,0,0), Vector3.new(0,0,1), Vector3.new(0,0,-1) }
@@ -4301,6 +4335,7 @@ do
     local _cloneFired = false
     local _started = false
     local _lastTPOk = false
+    local _tpGoalPos = nil
     local function endTP()
         isTeleporting = false
         if _G.SXE_StealStatus then _G.SXE_StealStatus.visualTarget = nil; _G.SXE_StealStatus.fillStart = nil end
@@ -4408,8 +4443,9 @@ do
             end
         end)
     end
-    local function doVelocityTP(_useCache)
-        if isTeleporting and (os.clock() - _tpStartedAt) < 30 then return end
+    -- One teleport attempt. Never call directly: doVelocityTP below owns the
+    -- re-entrancy lock, the arrival check and the retries.
+    local function _tpAttempt(_useCache)
         _lastTPOk = false
         isTeleporting = true
         _G.SXEIsTeleporting = true
@@ -4421,7 +4457,7 @@ do
         local char = player.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not hrp or not hum then endTP(); return false end
+        if not hrp or not hum then endTP(); return false, "nochar" end
         local allPets = scanAllPets(not _useCache)
         if #allPets == 0 then allPets = scanAllPets(true) end
         if #allPets == 0 then
@@ -4431,14 +4467,15 @@ do
                 allPets = scanAllPets(true)
             end
         end
-        if #allPets == 0 then endTP(); return false end
+        if #allPets == 0 then endTP(); return false, "nopets" end
         local pet = pickStealPet(allPets, hrp, true, true)
-        if not pet or not pet.position then endTP(); return false end
+        if not pet or not pet.position then endTP(); return false, "notarget" end
         if pet then pcall(armSteal, pet) end
         local _tpSpd = (Config and Config.TpSettings and Config.TpSettings.GrabbleTPSpeed) or 400
         local _cloneDelay = (Config and Config.TpSettings and Config.TpSettings.CloneDelayVal) or 0.35
         local petPos = pet.position
         local petName = pet.name
+        _tpGoalPos = petPos
         local adjY = petPos.Y
         if TALL_PETS[petName] then adjY = petPos.Y - TALL_OFFSET end
         local coordTable = adjY > UPPER_Y_THRESHOLD and UPPER or LOWER
@@ -4507,7 +4544,7 @@ do
         _G.SXE_StealStatus.target = pet
         -- pas de fillStart ici : barre seulement au vrai hold (executeStealAsync)
         local closestData, skyKey = findClosest(petPos, coordTable)
-        if not closestData or not skyKey then endTP(); return false end
+        if not closestData or not skyKey then endTP(); return false, "nocoord" end
         local destPos = closestData.coord
         local healConn = healLock(hum)
         carpetEngage()
@@ -4799,6 +4836,62 @@ do
         _lastTPOk = true
         endTP()
         return true
+    end
+    -- Did we actually end up at the brainrot we went for? A teleport that runs to
+    -- completion but leaves us across the map is a failure, and used to be
+    -- reported as a success.
+    local TP_ARRIVE_RADIUS = 70
+    local function _tpArrived()
+        if not _tpGoalPos then return _lastTPOk end
+        local st = _G.SXE_StealStatus
+        if (st and (st.carrying or st.hasPet)) or player:GetAttribute("HasBrainrot") == true then return true end
+        local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if not hrp or not hrp.Parent then return false end
+        return (hrp.Position - _tpGoalPos).Magnitude <= TP_ARRIVE_RADIUS
+    end
+    -- Public entry point. Retries the whole run instead of leaving the player
+    -- stranded, and always releases the lock -- an attempt that errored out used
+    -- to keep isTeleporting set, which silently ate every keypress for 30s.
+    local TP_MAX_ATTEMPTS = 3
+    local function doVelocityTP(_useCache)
+        if isTeleporting then
+            -- Stale lock from an attempt that errored: reclaim it instead of
+            -- refusing to teleport for the rest of the window.
+            if (os.clock() - _tpStartedAt) < 12 then return false end
+            endTP()
+        end
+        for attempt = 1, TP_MAX_ATTEMPTS do
+            _tpGoalPos = nil
+            -- A retry usually follows a death or a lagback: wait for the character
+            -- to come back instead of burning the attempt on a missing HRP.
+            if not (player.Character and player.Character:FindFirstChild("HumanoidRootPart")) then
+                local _w = os.clock()
+                repeat task.wait(0.1)
+                until (player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
+                    or os.clock() - _w > 6
+                task.wait(0.3)
+                pcall(carpetEngage)
+            end
+            local ok, res, reason = pcall(_tpAttempt, _useCache and attempt == 1)
+            endTP()
+            if not ok then warn("[XiHub] TP attempt " .. attempt .. " errored: " .. tostring(res)) end
+            if ok and res ~= false and _tpArrived() then
+                _lastTPOk = true
+                return true
+            end
+            _lastTPOk = false
+            -- Nothing to teleport to: retrying the same scan won't conjure a target.
+            if ok and (reason == "nopets" or reason == "notarget" or reason == "nocoord") then
+                pcall(ShowNotification, "TELEPORT", "no brainrot available")
+                return false
+            end
+            if attempt < TP_MAX_ATTEMPTS then
+                -- fresh scan on every retry: the pet we aimed at may be gone
+                task.wait(0.35)
+            end
+        end
+        pcall(ShowNotification, "TELEPORT", "failed " .. TP_MAX_ATTEMPTS .. "x - retry manually")
+        return false
     end
     _G.SXE_ExecuteManualTP = function()
         task.spawn(function() pcall(doVelocityTP) end)
