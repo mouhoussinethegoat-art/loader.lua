@@ -2766,6 +2766,9 @@ do
         return best, bestKey
     end
     local ARRIVE = 8
+    -- Within this many studs of the goal the follower stops using Humanoid jumps:
+    -- the hop is what makes an arrival on a brainrot look like a bounce.
+    local _JUMP_MUTE_DIST = 45
     -- Set further down, once _clearWide and voxelRoute exist. The follower is
     -- defined before both but needs them to corner-cut and to replan when stuck.
     local _pathClearHook, _pathReplanHook, _safestApproach
@@ -2882,6 +2885,9 @@ do
             done = true
             if hrp and hrp.Parent and waypoints[#waypoints] then
                 vZero(hrp)
+                -- Drop any latched jump so the landing is a landing, not a hop.
+                local hum = hrp.Parent:FindFirstChildOfClass("Humanoid")
+                if hum then pcall(function() hum.Jump = false end) end
                 -- Vanish: pas de snap CFrame (sinon serveur te tire en arriere)
                 if not rampMode and not noSnap then
                     local _, y = hrp.CFrame:ToEulerAnglesYXZ()
@@ -2961,7 +2967,12 @@ do
             -- was all it did. Now it asks the outer loop for a fresh route.
             if stall >= 25 then needReplan = true; return end
             if mag >= 0.1 then
-                if (allowJump or diff.Y > 10) and diff.Y > 5 and wpIdx < #waypoints then
+                -- Climbing is done with velocity, not with the Humanoid, so a jump
+                -- adds nothing but the hop you see when arriving on top of a
+                -- brainrot. Keep it for the long haul only, and never near the goal
+                -- or on the last legs of the route.
+                local nearGoal = (finalGoal - hrp.Position).Magnitude <= _JUMP_MUTE_DIST
+                if allowJump and diff.Y > 5 and wpIdx < #waypoints - 1 and not nearGoal then
                     local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
                     if hum then
                         local st = hum:GetState()
@@ -2970,6 +2981,9 @@ do
                             pcall(function() hum.Jump = true end)
                         end
                     end
+                elseif nearGoal then
+                    local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
+                    if hum and hum.Jump then pcall(function() hum.Jump = false end) end
                 end
                 local want = diff / mag
                 if curDir then
@@ -4400,6 +4414,22 @@ do
             pcall(function() prompt.MaxActivationDistance = oldMax end)
         end
     end)
+    -- Arriving on a brainrot ended in a visible hop: the Humanoid was still free
+    -- to enter Jumping while we pinned it in place with CFrame. Mute the state for
+    -- the arrival and restore it after.
+    local function muteJump(seconds)
+        local char = player.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum then return end
+        pcall(function()
+            hum.Jump = false
+            hum:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
+        end)
+        task.delay(seconds or 3, function()
+            local h = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+            if h then pcall(function() h:SetStateEnabled(Enum.HumanoidStateType.Jumping, true) end) end
+        end)
+    end
     local function healLock(hum)
         local maxHP = hum.MaxHealth; hum.Health = maxHP
         local conn; conn = RunService.Heartbeat:Connect(function()
@@ -4523,6 +4553,7 @@ do
             end
             local route = computeRoute(hrp.Position, _to, _faceDir)
             if not route or #route == 0 then route = { _to } end
+            muteJump(6)
             if #route == 1 and _clearWide(hrp.Position, _to) then
                 velGlideTo(hrp, _to, _tpSpd, _faceDir)
             else
@@ -4572,6 +4603,7 @@ do
             hrp.AssemblyAngularVelocity = Vector3.zero
         end
         local _stepped, _useRamp = buildApproachWaypoints(hrp.Position, destPos, facingDir)
+        muteJump(10)
         task.wait(0.25)
         if _useRamp and #_stepped == 1 and destPos.Y <= 10 then
             velGlideTo(hrp, destPos, _tpSpd, facingDir)
